@@ -6,3 +6,4 @@
 - **Applications** tab for incoming applicants, outgoing applications, and group offers, plus optional Anti-Whisper-Spam catcher while listed.
 - **My Listing** tab synced with both the Simple LFG mesh and Blizzard's native `C_LFGList`.
 - Native Blizzard Group Finder side-tab integration, Minimap button, Addon Compartment support, keybindings, and **For Devs** protocol documentation tab.
+- Explicit dungeon/activity selection on open (no automatic search of all dungeons) and animated radar/spinner search overlay.
