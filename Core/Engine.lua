@@ -27,8 +27,8 @@ SLFG.searchState = {
 
 local searchTimer = nil
 local lastPosSent = { wx = 0, wy = 0, at = 0 }
-local lastPresenceSentAt = 0
-local lastRReplyAt = 0
+local lastPresenceSentAt = -999
+local lastRReplyAt = -999
 
 local function Now()
     return (type(time) == "function" and time()) or 0
@@ -103,8 +103,7 @@ end
 -------------------------------------------------------------------------------
 -- Presence & Own Listing Broadcast
 -------------------------------------------------------------------------------
-function SLFG.BroadcastPresence()
-    lastPresenceSentAt = (type(GetTime) == "function" and GetTime()) or 0
+local function BuildPresenceFields()
     local cdb = SLFG.GetCharDB()
     local listing = cdb and cdb.ownListing
     local pos = SLFG.GetPlayerWorldPos()
@@ -120,8 +119,7 @@ function SLFG.BroadcastPresence()
     local members = (type(GetNumGroupMembers) == "function" and GetNumGroupMembers()) or 1
     if members < 1 then members = 1 end
 
-    -- P ~ name ~ class ~ level ~ spec ~ lang ~ extraLangs ~ cont ~ wx ~ wy ~ inst ~ active ~ mode ~ cat ~ acts ~ roles ~ members ~ note ~ accountID ~ playstyle
-    SLFG.BroadcastMesh("P", {
+    return {
         SLFG.GetMyFullName(),
         SLFG.GetMyClassFile(),
         myLevel,
@@ -141,7 +139,18 @@ function SLFG.BroadcastPresence()
         note,
         SLFG.GetDB().accountID or "",
         playstyle,
-    })
+    }
+end
+
+function SLFG.BroadcastPresence()
+    lastPresenceSentAt = (type(GetTime) == "function" and GetTime()) or 0
+    -- P ~ name ~ class ~ level ~ spec ~ lang ~ extraLangs ~ cont ~ wx ~ wy ~ inst ~ active ~ mode ~ cat ~ acts ~ roles ~ members ~ note ~ accountID ~ playstyle
+    SLFG.BroadcastMesh("P", BuildPresenceFields())
+end
+
+local function SendDirectPresence(whisperTarget)
+    if not whisperTarget then return end
+    SLFG.SendPacket("I", BuildPresenceFields(), "WHISPER", whisperTarget)
 end
 
 function SLFG.BroadcastPresenceThrottled(minGap)
@@ -270,6 +279,10 @@ SLFG:On("COMM_PACKET", function(msgType, p, channel, sender)
         if SLFG.applicants[key] then
             SLFG.applicants[key].pos = u.pos
             SLFG:Fire("APPLICANTS_CHANGED")
+        end
+        if msgType == "P" and u.whisperTarget and (not u.welcomedAt or (u.seenAt - u.welcomedAt) >= 45) then
+            u.welcomedAt = u.seenAt
+            SendDirectPresence(u.whisperTarget)
         end
         if active or prevActive then
             ScheduleMeshRebuild(1.0)
@@ -1102,7 +1115,7 @@ SLFG:RegisterWoWEvent("LFG_LIST_SEARCH_RESULT_UPDATED", function()
     ScheduleMeshRebuild(0.25)
 end)
 
-local function SyncBlizzardActiveEntry()
+local function SyncBlizzardActiveEntry(silent)
     if type(C_LFGList) ~= "table" or type(C_LFGList.HasActiveEntryInfo) ~= "function" then return end
     local ok, has = pcall(C_LFGList.HasActiveEntryInfo)
     if ok and has == true then
@@ -1114,18 +1127,22 @@ local function SyncBlizzardActiveEntry()
             cdb.ownListing.activityIDs = CopyTable(acts)
             local generalPlaystyle = SLFG.ReadableNum(entry.generalPlaystyle)
             cdb.ownListing.generalPlaystyle = SLFG.IsPlaystyle(generalPlaystyle) and generalPlaystyle or nil
-            SLFG.BroadcastPresence()
+            if not silent then
+                SLFG.BroadcastPresence()
+            end
             SLFG:Fire("OWN_LISTING_CHANGED")
         end
     end
 end
 
-SLFG:RegisterWoWEvent("LFG_LIST_ACTIVE_ENTRY_UPDATE", SyncBlizzardActiveEntry)
+SLFG:RegisterWoWEvent("LFG_LIST_ACTIVE_ENTRY_UPDATE", function()
+    SyncBlizzardActiveEntry(false)
+end)
 
 SLFG:On("MESH_READY", function()
-    SyncBlizzardActiveEntry()
+    SyncBlizzardActiveEntry(true)
     SLFG.BroadcastPresence()
-    C_Timer.After(1.0, function()
+    C_Timer.After(2.2, function()
         SLFG.BroadcastMesh("R", {})
     end)
 end)

@@ -19,6 +19,9 @@ local channelPausedUntil = 0
 local lastReadyChannel = nil
 local packetsSent = 0
 local packetsRecv = 0
+local lastChannelSendAt = -999
+local lastSendErr = nil
+local CHANNEL_MIN_GAP = 1.6
 local watchdogStarted = false
 
 local function Now()
@@ -76,7 +79,7 @@ local function CheckMeshReady()
 end
 
 function SLFG.GetMeshStatus()
-    return factionChannelName, SLFG.GetMeshChannelID(), packetsSent, packetsRecv
+    return factionChannelName, SLFG.GetMeshChannelID(), packetsSent, packetsRecv, lastSendErr
 end
 
 local function JoinMeshChannel()
@@ -130,6 +133,13 @@ local function FlushQueue()
                 table.remove(outQueue, 1)
                 break
             end
+            local elapsed = Now() - lastChannelSendAt
+            if elapsed < CHANNEL_MIN_GAP then
+                if not flushTimer then
+                    flushTimer = C_Timer.NewTimer(CHANNEL_MIN_GAP - elapsed + 0.05, FlushQueue)
+                end
+                break
+            end
         elseif item.dist == "GUILD" and (type(IsInGuild) ~= "function" or not IsInGuild()) then
             table.remove(outQueue, 1)
             target = false
@@ -141,21 +151,26 @@ local function FlushQueue()
         if target ~= false then
             local ok, res = pcall(C_ChatInfo.SendAddonMessage, PREFIX, item.msg, item.dist, target)
             local r = ok and SLFG.Readable(res, 0) or -1
+            if item.dist == "CHANNEL" then
+                lastChannelSendAt = Now()
+            end
             if r == 11 then -- Chat lockdown
                 holdUntil = Now() + 2
                 break
             elseif r == 3 or r == 8 then -- Throttled
-                if item.dist == "CHANNEL" then
-                    table.remove(outQueue, 1)
-                else
-                    item.tries = (item.tries or 0) + 1
-                    if item.tries >= 5 then table.remove(outQueue, 1) end
-                    break
-                end
+                item.tries = (item.tries or 0) + 1
+                holdUntil = Now() + 1.8
+                if item.tries >= 5 then table.remove(outQueue, 1) end
+                break
             else
                 table.remove(outQueue, 1)
                 tokens = tokens - 1
-                if r == 0 then packetsSent = packetsSent + 1 end
+                if r == 0 then
+                    packetsSent = packetsSent + 1
+                    lastSendErr = nil
+                else
+                    lastSendErr = r
+                end
             end
         end
     end
@@ -181,7 +196,13 @@ function SLFG.SendPacket(msgType, fields, dist, target)
     end
 
     dist = dist or "CHANNEL"
-    outQueue[#outQueue + 1] = { msg = payload, dist = dist, target = target, tries = 0 }
+    for _, existing in ipairs(outQueue) do
+        if existing.kind == msgType and existing.dist == dist and existing.target == target then
+            existing.msg = payload
+            return true
+        end
+    end
+    outQueue[#outQueue + 1] = { kind = msgType, msg = payload, dist = dist, target = target, tries = 0 }
     if not flushTimer then
         FlushQueue()
     end

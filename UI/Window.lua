@@ -350,10 +350,14 @@ local function BuildMainWindow()
         GameTooltip:SetOwner(self, "ANCHOR_TOP")
         GameTooltip:SetText(L.NET_TOOLTIP_TITLE, 0, 0.82, 0.7)
         if SLFG.GetMeshStatus then
-            local chName, chID, sent, recv = SLFG.GetMeshStatus()
+            local chName, chID, sent, recv, lastErr = SLFG.GetMeshStatus()
             local chLabel = chID and (tostring(chName) .. " (#" .. tostring(chID) .. ")") or (tostring(chName or "?") .. " (offline)")
+            local txRx = ((sent or 0) == 0 and lastErr)
+                and string.format("TX: 0 (Code %s) / RX: %d", tostring(lastErr), recv or 0)
+                or string.format("TX: %d / RX: %d", sent or 0, recv or 0)
+            local rCol, gCol, bCol = ((sent or 0) == 0 and lastErr) and 1 or 0.65, ((sent or 0) == 0 and lastErr) and 0.55 or 0.85, ((sent or 0) == 0 and lastErr) and 0.2 or 0.65
             GameTooltip:AddDoubleLine(string.format(L.NET_TOOLTIP_CHANNEL, chLabel),
-                string.format("TX: %d / RX: %d", sent or 0, recv or 0), 0.9, 0.9, 0.9, 0.65, 0.85, 0.65)
+                txRx, 0.9, 0.9, 0.9, rCol, gCol, bCol)
         end
         local names = {}
         local nowT = (type(time) == "function" and time()) or 0
