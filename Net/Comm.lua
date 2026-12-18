@@ -16,6 +16,10 @@ local factionChannelName = nil
 local channelWalkIndex = 1
 local channelJoined = false
 local channelPausedUntil = 0
+local lastReadyChannel = nil
+local packetsSent = 0
+local packetsRecv = 0
+local watchdogStarted = false
 
 local function Now()
     return (type(GetTime) == "function" and GetTime()) or 0
@@ -57,6 +61,24 @@ local function HideChannelFromChatFrames(chanName)
     end
 end
 
+local function CheckMeshReady()
+    local id = SLFG.GetMeshChannelID()
+    if id and factionChannelName then
+        channelJoined = true
+        HideChannelFromChatFrames(factionChannelName)
+        if lastReadyChannel ~= (factionChannelName .. ":" .. tostring(id)) then
+            lastReadyChannel = factionChannelName .. ":" .. tostring(id)
+            SLFG:Fire("MESH_READY", factionChannelName, id)
+        end
+        return true
+    end
+    return false
+end
+
+function SLFG.GetMeshStatus()
+    return factionChannelName, SLFG.GetMeshChannelID(), packetsSent, packetsRecv
+end
+
 local function JoinMeshChannel()
     if Now() < channelPausedUntil then return end
     if type(JoinTemporaryChannel) ~= "function" and type(JoinChannelByName) ~= "function" then return end
@@ -68,6 +90,9 @@ local function JoinMeshChannel()
         pcall(JoinChannelByName, name)
     end
     HideChannelFromChatFrames(name)
+    if not CheckMeshReady() and type(C_Timer) == "table" and type(C_Timer.After) == "function" then
+        C_Timer.After(2.0, CheckMeshReady)
+    end
 end
 
 function SLFG.GetMeshChannelID()
@@ -130,6 +155,7 @@ local function FlushQueue()
             else
                 table.remove(outQueue, 1)
                 tokens = tokens - 1
+                if r == 0 then packetsSent = packetsSent + 1 end
             end
         end
     end
@@ -191,10 +217,9 @@ SLFG:RegisterWoWEvent("CHANNEL_PASSWORD_REQUEST", function(_, chanName)
 end)
 
 SLFG:RegisterWoWEvent("CHAT_MSG_CHANNEL_NOTICE", function(_, noticeType, _, _, _, _, _, _, _, chanBaseName)
-    if factionChannelName and chanBaseName == factionChannelName then
+    if factionChannelName and type(chanBaseName) == "string" and chanBaseName:lower() == factionChannelName:lower() then
         if noticeType == "YOU_JOINED" or noticeType == "YOU_CHANGED" then
-            channelJoined = true
-            HideChannelFromChatFrames(factionChannelName)
+            CheckMeshReady()
         elseif noticeType == "WRONG_PASSWORD" or noticeType == "BANNED" then
             if channelWalkIndex < 5 then
                 channelWalkIndex = channelWalkIndex + 1
@@ -203,6 +228,17 @@ SLFG:RegisterWoWEvent("CHAT_MSG_CHANNEL_NOTICE", function(_, noticeType, _, _, _
         end
     end
 end)
+
+local addNoticeFilter = (type(ChatFrameUtil) == "table" and ChatFrameUtil.AddMessageEventFilter) or ChatFrame_AddMessageEventFilter
+if type(addNoticeFilter) == "function" then
+    addNoticeFilter("CHAT_MSG_CHANNEL_NOTICE", function(_, _, _, _, _, chanString, _, _, _, _, chanBase)
+        local s = SLFG.ReadableStr(chanBase) or SLFG.ReadableStr(chanString)
+        if s and s:lower():find("slfgfnet", 1, true) then
+            return true
+        end
+        return false
+    end)
+end
 
 SLFG:RegisterWoWEvent("CHAT_MSG_ADDON", function(_, prefix, message, channel, sender)
     if prefix ~= PREFIX then return end
@@ -224,6 +260,7 @@ SLFG:RegisterWoWEvent("CHAT_MSG_ADDON", function(_, prefix, message, channel, se
 
     local msgType = parts[1]
     if not msgType or msgType == "" then return end
+    packetsRecv = packetsRecv + 1
     SLFG:Fire("COMM_PACKET", msgType, parts, channel, sender)
 end)
 
@@ -231,7 +268,17 @@ SLFG:RegisterWoWEvent("PLAYER_ENTERING_WORLD", function()
     if type(C_ChatInfo) == "table" and type(C_ChatInfo.RegisterAddonMessagePrefix) == "function" then
         pcall(C_ChatInfo.RegisterAddonMessagePrefix, PREFIX)
     end
-    if not channelJoined then
-        C_Timer.After(6, JoinMeshChannel)
+    if not CheckMeshReady() then
+        C_Timer.After(2.5, JoinMeshChannel)
+    end
+    if not watchdogStarted and type(C_Timer) == "table" and type(C_Timer.NewTicker) == "function" then
+        watchdogStarted = true
+        C_Timer.NewTicker(60, function()
+            if not SLFG.GetMeshChannelID() then
+                JoinMeshChannel()
+            else
+                CheckMeshReady()
+            end
+        end)
     end
 end)

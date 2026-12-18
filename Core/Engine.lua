@@ -27,6 +27,8 @@ SLFG.searchState = {
 
 local searchTimer = nil
 local lastPosSent = { wx = 0, wy = 0, at = 0 }
+local lastPresenceSentAt = 0
+local lastRReplyAt = 0
 
 local function Now()
     return (type(time) == "function" and time()) or 0
@@ -102,6 +104,7 @@ end
 -- Presence & Own Listing Broadcast
 -------------------------------------------------------------------------------
 function SLFG.BroadcastPresence()
+    lastPresenceSentAt = (type(GetTime) == "function" and GetTime()) or 0
     local cdb = SLFG.GetCharDB()
     local listing = cdb and cdb.ownListing
     local pos = SLFG.GetPlayerWorldPos()
@@ -139,6 +142,13 @@ function SLFG.BroadcastPresence()
         SLFG.GetDB().accountID or "",
         playstyle,
     })
+end
+
+function SLFG.BroadcastPresenceThrottled(minGap)
+    local nowT = (type(GetTime) == "function" and GetTime()) or 0
+    if (nowT - lastPresenceSentAt) >= (minGap or 20) then
+        SLFG.BroadcastPresence()
+    end
 end
 
 function SLFG.PublishOwnListing(mode, categoryID, activityIDs, roles, note, generalPlaystyle)
@@ -272,9 +282,10 @@ SLFG:On("COMM_PACKET", function(msgType, p, channel, sender)
         end
 
     elseif msgType == "R" then
-        local cdb = SLFG.GetCharDB()
-        if cdb and cdb.ownListing and cdb.ownListing.active then
-            C_Timer.After(math.random(5, 25) / 10, SLFG.BroadcastPresence)
+        local nowT = (type(GetTime) == "function" and GetTime()) or 0
+        if (nowT - lastRReplyAt) >= 12 then
+            lastRReplyAt = nowT
+            C_Timer.After(math.random(4, 22) / 10, SLFG.BroadcastPresence)
         end
 
     elseif msgType == "Q" then
@@ -1091,7 +1102,7 @@ SLFG:RegisterWoWEvent("LFG_LIST_SEARCH_RESULT_UPDATED", function()
     ScheduleMeshRebuild(0.25)
 end)
 
-SLFG:RegisterWoWEvent("LFG_LIST_ACTIVE_ENTRY_UPDATE", function()
+local function SyncBlizzardActiveEntry()
     if type(C_LFGList) ~= "table" or type(C_LFGList.HasActiveEntryInfo) ~= "function" then return end
     local ok, has = pcall(C_LFGList.HasActiveEntryInfo)
     if ok and has == true then
@@ -1107,7 +1118,29 @@ SLFG:RegisterWoWEvent("LFG_LIST_ACTIVE_ENTRY_UPDATE", function()
             SLFG:Fire("OWN_LISTING_CHANGED")
         end
     end
+end
+
+SLFG:RegisterWoWEvent("LFG_LIST_ACTIVE_ENTRY_UPDATE", SyncBlizzardActiveEntry)
+
+SLFG:On("MESH_READY", function()
+    SyncBlizzardActiveEntry()
+    SLFG.BroadcastPresence()
+    C_Timer.After(1.0, function()
+        SLFG.BroadcastMesh("R", {})
+    end)
 end)
+
+SLFG:RegisterWoWEvent("PLAYER_ENTERING_WORLD", function()
+    C_Timer.After(4, function()
+        if not SLFG.GetMeshChannelID() then
+            SLFG.BroadcastPresence()
+            SLFG.BroadcastMesh("R", {})
+        end
+    end)
+end)
+
+-- Periodic presence heartbeat (every 75s) so online addon users stay visible
+C_Timer.NewTicker(75, SLFG.BroadcastPresence)
 
 -- Live position heartbeat for pending applications (every 15s if moved > 25m)
 C_Timer.NewTicker(15, function()

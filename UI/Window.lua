@@ -342,12 +342,49 @@ local function BuildMainWindow()
     statsText:SetPoint("LEFT", statsIcon, "RIGHT", 4, 0)
     f.statsText = statsText
 
+    local statsHit = CreateFrame("Frame", nil, content)
+    statsHit:SetPoint("TOPLEFT", statsIcon, "TOPLEFT", -4, 4)
+    statsHit:SetPoint("BOTTOMRIGHT", statsText, "BOTTOMRIGHT", 6, -4)
+    statsHit:EnableMouse(true)
+    statsHit:SetScript("OnEnter", function(self)
+        GameTooltip:SetOwner(self, "ANCHOR_TOP")
+        GameTooltip:SetText(L.NET_TOOLTIP_TITLE, 0, 0.82, 0.7)
+        if SLFG.GetMeshStatus then
+            local chName, chID, sent, recv = SLFG.GetMeshStatus()
+            local chLabel = chID and (tostring(chName) .. " (#" .. tostring(chID) .. ")") or (tostring(chName or "?") .. " (offline)")
+            GameTooltip:AddDoubleLine(string.format(L.NET_TOOLTIP_CHANNEL, chLabel),
+                string.format("TX: %d / RX: %d", sent or 0, recv or 0), 0.9, 0.9, 0.9, 0.65, 0.85, 0.65)
+        end
+        local names = {}
+        local nowT = (type(time) == "function" and time()) or 0
+        for _, u in pairs(SLFG.addonUsers or {}) do
+            if (nowT - (u.seenAt or 0)) <= 600 and u.name then
+                names[#names + 1] = u.name
+            end
+        end
+        if #names > 0 then
+            table.sort(names)
+            local shown = {}
+            for i = 1, math.min(#names, 10) do shown[i] = names[i] end
+            if #names > 10 then shown[#shown + 1] = "+" .. (#names - 10) end
+            GameTooltip:AddLine(" ")
+            GameTooltip:AddLine(table.concat(shown, ", "), 0.85, 0.85, 0.85, true)
+        end
+        GameTooltip:AddLine(" ")
+        GameTooltip:AddLine(L.NET_TOOLTIP_HINT, 0.6, 0.6, 0.6, true)
+        GameTooltip:Show()
+    end)
+    statsHit:SetScript("OnLeave", GameTooltip_Hide)
+
     f:SetScript("OnShow", function()
         if PlaySound and SOUNDKIT then pcall(PlaySound, SOUNDKIT.IG_CHARACTER_INFO_OPEN) end
         UpdateStatusAndBadges()
         if SLFG.GetUserStats and f.statsText then
             local acc, chars, online = SLFG.GetUserStats()
             f.statsText:SetText(string.format(L.FOOTER_STATS, online, acc, chars))
+        end
+        if SLFG.BroadcastPresenceThrottled then
+            SLFG.BroadcastPresenceThrottled(25)
         end
     end)
     f:SetScript("OnHide", function()
