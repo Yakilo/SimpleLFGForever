@@ -1,0 +1,39 @@
+## Interface: 16001
+## Title: Simple LFG |cff00d1b2Forever|r
+## Notes: Lightweight bidirectional LFG tool with whisper-free addon applications, live dungeon distance in meters, and language filtering. Type /slfg
+## Notes-deDE: Schlankes LFG-Tool mit flüsterfreien Addon-Bewerbungen, Live-Dungeon-Distanz in Metern und Sprachfilter. Tippe /slfg
+## Notes-esES: Herramienta LFG con solicitudes sin susurros, distancia al calabozo en tiempo real y filtros de idioma. Escribe /slfg
+## Notes-esMX: Herramienta LFG con solicitudes sin susurros, distancia al calabozo en tiempo real y filtros de idioma. Escribe /slfg
+## Notes-frFR: Outil LFG avec candidatures sans message privé, distance du donjon en direct et filtres de langue. Tapez /slfg
+## Notes-itIT: Strumento LFG con candidature senza sussurri, distanza dal dungeon in tempo reale e filtri lingua. Digita /slfg
+## Notes-ptBR: Ferramenta LFG com candidaturas sem sussurro, distância até a masmorra em tempo real e filtros de idioma. Digite /slfg
+## Notes-ruRU: Поиск групп без шёпота, расстояние до подземелья в реальном времени и фильтр языков. Введите /slfg
+## Notes-koKR: 귓속말 없는 파티 신청, 실시간 던전 거리 및 언어 필터를 제공하는 LFG 도구입니다. /slfg 입력
+## Notes-zhCN: 支持免密语申请、实时副本距离和语言筛选的组队工具。输入 /slfg
+## Notes-zhTW: 支援免密語申請、即時副本距離和語言篩選的組隊工具。輸入 /slfg
+## Category: Group Finder
+## IconTexture: Interface\AddOns\SimpleLFGForever\Textures\icon.png
+## Author: Simple LFG Forever
+## Version: 1.0.0
+## SavedVariables: SimpleLFGForeverDB
+## SavedVariablesPerCharacter: SimpleLFGForeverCharDB
+## AddonCompartmentFunc: SimpleLFGForever_OnAddonCompartmentClick
+## AddonCompartmentFuncOnEnter: SimpleLFGForever_OnAddonCompartmentEnter
+## AddonCompartmentFuncOnLeave: SimpleLFGForever_OnAddonCompartmentLeave
+
+Locales\Locales.lua
+Core\Utils.lua
+Core\DB.lua
+Data\Dungeons.lua
+Core\Coords.lua
+Core\Language.lua
+Net\Comm.lua
+Core\Engine.lua
+UI\Style.lua
+UI\Window.lua
+UI\TabBrowse.lua
+UI\TabApplicants.lua
+UI\TabListing.lua
+UI\TabDevs.lua
+UI\Toast.lua
+UI\Launchers.lua

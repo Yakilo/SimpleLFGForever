@@ -1,0 +1,8 @@
+<Bindings>
+    <Binding name="SIMPLELFGFOREVER_TOGGLE" header="SIMPLELFGFOREVER" category="ADDONS">
+        SimpleLFGForever_ToggleWindow()
+    </Binding>
+    <Binding name="SIMPLELFGFOREVER_APPLICANTS" category="ADDONS">
+        SimpleLFGForever_OpenApplicants()
+    </Binding>
+</Bindings>

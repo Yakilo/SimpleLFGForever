@@ -1,0 +1,1348 @@
+local addonName, SLFG = ...
+local L = SLFG.L
+local UI = SLFG.UI
+
+local CATEGORIES = {
+    { id = 2,   label = L.CATEGORY_DUNGEONS },
+    { id = 114, label = L.CATEGORY_RAIDS },
+}
+
+local DIST_OPTIONS = {
+    { value = 0,    label = L.DISTANCE_ALL },
+    { value = 500,  label = L.DISTANCE_500 },
+    { value = 1500, label = L.DISTANCE_1500 },
+    { value = 3000, label = L.DISTANCE_3000 },
+    { value = 5000, label = L.DISTANCE_5000 },
+    { value = -1,   label = L.DISTANCE_CONTINENT },
+}
+
+local SORT_OPTIONS = {
+    { value = "distance", label = L.SORT_DISTANCE },
+    { value = "members",  label = L.SORT_MEMBERS },
+    { value = "name",     label = L.SORT_NAME },
+}
+
+local function GetOptionLabel(options, key, value, fallback)
+    for _, option in ipairs(options) do
+        if option[key] == value then return option.label end
+    end
+    return fallback
+end
+
+local function GetAvailableCategories()
+    if type(C_LFGList) == "table"
+        and type(C_LFGList.GetAvailableCategories) == "function"
+        and type(C_LFGList.GetLfgCategoryInfo) == "function" then
+        local ok, categoryIDs = pcall(C_LFGList.GetAvailableCategories)
+        if ok and type(categoryIDs) == "table" then
+            local categories = {}
+            for _, id in ipairs(categoryIDs) do
+                local okInfo, info = pcall(C_LFGList.GetLfgCategoryInfo, id)
+                if okInfo and type(info) == "table" and type(info.name) == "string"
+                    and #SLFG.GetActivityChoices(id) > 0 then
+                    categories[#categories + 1] = { id = id, label = info.name }
+                end
+            end
+            if #categories > 0 then return categories end
+        end
+    end
+    return CATEGORIES
+end
+
+local CLASSES = { "WARRIOR", "PALADIN", "HUNTER", "ROGUE", "PRIEST", "SHAMAN", "MAGE", "WARLOCK", "DRUID" }
+local AUTO_REFRESH_INTERVAL = 30
+
+function SLFG.BuildBrowseTab(parent, mode)
+    local panel = CreateFrame("Frame", nil, parent)
+    local cdb = SLFG.GetCharDB()
+    local db = SLFG.GetDB()
+    local filters = (mode == "PLAYER") and cdb.playerSearchFilters or cdb.groupSearchFilters
+    filters.playstyles = filters.playstyles or {}
+    local autoRefreshTicker
+
+    local function StopAutoRefresh()
+        if autoRefreshTicker then
+            autoRefreshTicker:Cancel()
+            autoRefreshTicker = nil
+        end
+    end
+
+    local function StartAutoRefresh()
+        StopAutoRefresh()
+        if not filters.autoRefresh or not panel:IsVisible() then return end
+        autoRefreshTicker = C_Timer.NewTicker(AUTO_REFRESH_INTERVAL, function()
+            if not panel:IsVisible() then
+                StopAutoRefresh()
+                return
+            end
+            if not SLFG.searchState.searching then
+                SLFG.ExecuteSearch(mode, filters)
+            end
+        end)
+    end
+
+    local function IsActivityVisible(id, activity)
+        if activity.cat ~= 2 or db.showAllDungeonLevels then return true end
+        local playerLevel = type(UnitLevel) == "function" and UnitLevel("player") or nil
+        if type(playerLevel) ~= "number" or playerLevel <= 0 then return true end
+        return playerLevel >= activity.min and playerLevel <= activity.max
+    end
+
+    local function IsChoiceSelected(choice)
+        for _, activityID in ipairs(filters.activityIDs or {}) do
+            for _, choiceID in ipairs(choice.activityIDs) do
+                if activityID == choiceID then return true end
+            end
+        end
+        return false
+    end
+
+    local function ToggleChoice(choice)
+        filters.activityIDs = filters.activityIDs or {}
+        if IsChoiceSelected(choice) then
+            local choiceIDs = {}
+            for _, id in ipairs(choice.activityIDs) do choiceIDs[id] = true end
+            local remaining = {}
+            for _, id in ipairs(filters.activityIDs) do
+                if not choiceIDs[id] then remaining[#remaining + 1] = id end
+            end
+            filters.activityIDs = remaining
+        else
+            for _, id in ipairs(choice.activityIDs) do
+                filters.activityIDs[#filters.activityIDs + 1] = id
+            end
+        end
+    end
+
+    local function GetSelectedChoices()
+        local selected = {}
+        local choices = SLFG.GetActivityChoices(filters.categoryID or 2)
+        local available = {}
+        for _, choice in ipairs(choices) do
+            for _, id in ipairs(choice.activityIDs) do available[id] = true end
+        end
+        local retained = {}
+        for _, id in ipairs(filters.activityIDs or {}) do
+            if available[id] then retained[#retained + 1] = id end
+        end
+        filters.activityIDs = retained
+        for _, choice in ipairs(choices) do
+            if IsChoiceSelected(choice) then selected[#selected + 1] = choice end
+        end
+        return selected
+    end
+
+    local function EnsurePlayerActivitySelected()
+        if mode ~= "PLAYER" then return end
+
+        local choices = SLFG.GetActivityChoices(filters.categoryID or 2)
+        local selected = GetSelectedChoices()
+        if selected[1] and IsActivityVisible(selected[1].id, selected[1].act) then
+            filters.activityIDs = CopyTable(selected[1].activityIDs)
+            return
+        end
+
+        filters.activityIDs = {}
+        for _, choice in ipairs(choices) do
+            if IsActivityVisible(choice.id, choice.act) then
+                filters.activityIDs = CopyTable(choice.activityIDs)
+                return
+            end
+        end
+    end
+    EnsurePlayerActivitySelected()
+
+    local categoryPicker
+    -- 1. Two-Row Top Toolbar (prevents neighboring dropdowns from clipping)
+    local toolbar = CreateFrame("Frame", nil, panel)
+    toolbar:SetHeight(68)
+    toolbar:SetPoint("TOPLEFT", 0, -2)
+    toolbar:SetPoint("TOPRIGHT", 0, -2)
+
+    local function GetCategoryLabel(categoryID)
+        return GetOptionLabel(GetAvailableCategories(), "id", categoryID, L.CATEGORY_DUNGEONS)
+    end
+    local catBtn = UI.CreateWoWButton(toolbar, GetCategoryLabel(filters.categoryID or 2), 108, 24)
+    catBtn:SetPoint("TOPLEFT", toolbar, "TOPLEFT", 0, -4)
+    catBtn:SetScript("OnClick", function()
+        if categoryPicker then categoryPicker:Show() end
+    end)
+    panel.catBtn = catBtn
+
+    local function UpdateActText()
+        local selected = GetSelectedChoices()
+        local n = #selected
+        if n == 0 then
+            panel.actBtn:OverrideText(mode == "PLAYER"
+                and GetCategoryLabel(filters.categoryID or 2) or L.ALL_ACTIVITIES)
+        elseif n == 1 then
+            local choice = selected[1]
+            panel.actBtn:OverrideText(SLFG.GetActivityIconMarkup(choice.id) .. choice.name)
+        else
+            panel.actBtn:OverrideText(SLFG.GetActivityIconMarkup(selected[1].id)
+                .. string.format(L.ACTIVITIES_SELECTED, n))
+        end
+    end
+
+    local actBtn = UI.CreateWoWDropdown(toolbar, 180, L.ALL_ACTIVITIES, function(_, root)
+        if mode ~= "PLAYER" then
+            root:CreateRadio(L.ALL_ACTIVITIES, function()
+                return not (filters.activityIDs and #filters.activityIDs > 0)
+            end, function()
+                filters.activityIDs = {}
+                UpdateActText()
+                SLFG.RebuildFilteredResults()
+            end)
+        end
+
+        local list = {}
+        for _, choice in ipairs(SLFG.GetActivityChoices(filters.categoryID or 2)) do
+            if IsActivityVisible(choice.id, choice.act) then
+                list[#list + 1] = {
+                    id = choice.id,
+                    activityIDs = choice.activityIDs,
+                    name = choice.name,
+                    label = SLFG.GetActivityIconMarkup(choice.id)
+                        .. string.format("%s (%d-%d)", choice.name, choice.act.min, choice.act.max),
+                    min = choice.act.min,
+                }
+            end
+        end
+        table.sort(list, function(a, b)
+            if a.min ~= b.min then return a.min < b.min end
+            return a.label < b.label
+        end)
+        for _, item in ipairs(list) do
+            if mode == "PLAYER" then
+                root:CreateRadio(item.label, function()
+                    return IsChoiceSelected(item)
+                end, function()
+                    filters.activityIDs = {}
+                    for _, id in ipairs(item.activityIDs) do
+                        filters.activityIDs[#filters.activityIDs + 1] = id
+                    end
+                    UpdateActText()
+                    SLFG.RebuildFilteredResults()
+                end)
+            else
+                root:CreateCheckbox(item.label, function()
+                    return IsChoiceSelected(item)
+                end, function()
+                    ToggleChoice(item)
+                    UpdateActText()
+                    SLFG.RebuildFilteredResults()
+                end)
+            end
+        end
+    end)
+    actBtn:SetPoint("TOPLEFT", catBtn, "TOPRIGHT", 6, 0)
+    panel.actBtn = actBtn
+    UpdateActText()
+
+    -- 3 Role Icon Toggles
+    local tBtn = UI.CreateRoleIconToggle(toolbar, "TANK", 24, function(v)
+        filters.roles.TANK = v or false; SLFG.RebuildFilteredResults()
+    end, L.ROLE_TANK, true)
+    tBtn:SetPoint("TOPLEFT", actBtn, "TOPRIGHT", 8, -2)
+    tBtn:SetFilterState(filters.roles.TANK)
+
+    local hBtn = UI.CreateRoleIconToggle(toolbar, "HEALER", 24, function(v)
+        filters.roles.HEALER = v or false; SLFG.RebuildFilteredResults()
+    end, L.ROLE_HEALER, true)
+    hBtn:SetPoint("TOPLEFT", tBtn, "TOPRIGHT", 3, 0)
+    hBtn:SetFilterState(filters.roles.HEALER)
+
+    local dBtn = UI.CreateRoleIconToggle(toolbar, "DAMAGER", 24, function(v)
+        filters.roles.DAMAGER = v or false; SLFG.RebuildFilteredResults()
+    end, L.ROLE_DAMAGER, true)
+    dBtn:SetPoint("TOPLEFT", hBtn, "TOPRIGHT", 3, 0)
+    dBtn:SetFilterState(filters.roles.DAMAGER)
+
+    -- Language Dropdown (client languages, with flags)
+    local LANG_TAGS = { "DE", "EN", "FR", "ES", "IT", "PT", "RU" }
+    local function FlagStr(tag)
+        return "|T" .. UI.FlagTexture(tag) .. ":11:16|t "
+    end
+    filters.languages = filters.languages or {}
+    local function LangSummary()
+        if filters.sameLanguageOnly then
+            return FlagStr(SLFG.GetPrimaryLangTag()) .. L.LANG_ONLY_MINE
+        end
+        local sel = {}
+        for _, t in ipairs(LANG_TAGS) do
+            if filters.languages[t] then sel[#sel + 1] = t end
+        end
+        if #sel == 0 then return L.LANG_ALL end
+        if #sel == 1 then return FlagStr(sel[1]) .. (L["LANG_" .. sel[1]] or sel[1]) end
+        local s = ""
+        for _, t in ipairs(sel) do s = s .. FlagStr(t) end
+        return s
+    end
+    local langBtn
+    local function LangChanged()
+        langBtn:OverrideText(LangSummary())
+        SLFG.ExecuteSearch(mode, filters)
+    end
+    langBtn = UI.CreateWoWDropdown(toolbar, 140, L.LANG_ALL, function(_, root)
+        root:CreateRadio(L.LANG_ALL, function()
+            return not filters.sameLanguageOnly and not next(filters.languages)
+        end, function()
+            filters.sameLanguageOnly = false
+            wipe(filters.languages)
+            LangChanged()
+        end)
+        root:CreateRadio(FlagStr(SLFG.GetPrimaryLangTag()) .. L.LANG_ONLY_MINE, function()
+            return filters.sameLanguageOnly == true
+        end, function()
+            filters.sameLanguageOnly = true
+            wipe(filters.languages)
+            LangChanged()
+        end)
+        root:CreateDivider()
+        for _, t in ipairs(LANG_TAGS) do
+            root:CreateCheckbox(FlagStr(t) .. (L["LANG_" .. t] or t), function()
+                return filters.languages[t] == true
+            end, function()
+                filters.sameLanguageOnly = false
+                filters.languages[t] = (not filters.languages[t]) or nil
+                LangChanged()
+            end)
+        end
+    end)
+    langBtn:SetPoint("TOPLEFT", toolbar, "TOPLEFT", 0, -40)
+    langBtn:OverrideText(LangSummary())
+
+    -- Distance Dropdown
+    local distBtn = UI.CreateWoWDropdown(toolbar, 122,
+        GetOptionLabel(DIST_OPTIONS, "value", filters.maxMeters or 0, L.DISTANCE_ALL), function(_, root)
+        for _, opt in ipairs(DIST_OPTIONS) do
+            root:CreateRadio(opt.label, function() return (filters.maxMeters or 0) == opt.value end, function()
+                filters.maxMeters = opt.value
+                panel.distBtn:OverrideText(opt.label)
+                SLFG.RebuildFilteredResults()
+            end)
+        end
+    end)
+    distBtn:SetPoint("TOPLEFT", langBtn, "TOPRIGHT", 6, 0)
+    panel.distBtn = distBtn
+
+    -- Right-anchored Search & Filter Buttons (never clip!)
+    local searchBtn = UI.CreateWoWButton(toolbar, L.BTN_SEARCH, 90, 24)
+    searchBtn:SetPoint("TOPRIGHT", toolbar, "TOPRIGHT", 0, -40)
+    searchBtn:SetScript("OnClick", function()
+        SLFG.ExecuteSearch(mode, filters)
+    end)
+
+    local filterOpen = false
+    local moreBtn = CreateFrame("Button", nil, toolbar, "UIMenuButtonStretchTemplate")
+    moreBtn:SetSize(72, 24)
+    moreBtn:SetPoint("TOPRIGHT", toolbar, "TOPRIGHT", -96, -40)
+    moreBtn:SetText(L.BTN_MORE_FILTERS)
+    local warnIcon = moreBtn:CreateTexture(nil, "OVERLAY")
+    warnIcon:SetTexture(UI.TEX.WARNING)
+    warnIcon:SetSize(12, 12)
+    warnIcon:SetPoint("TOPRIGHT", -2, -2)
+    warnIcon:Hide()
+
+    -- 2. Collapsible Filter Drawer
+    local drawer = CreateFrame("Frame", nil, panel, "InsetFrameTemplate")
+    drawer:SetHeight(90)
+    drawer:SetPoint("TOPLEFT", toolbar, "BOTTOMLEFT", 0, -4)
+    drawer:SetPoint("TOPRIGHT", toolbar, "BOTTOMRIGHT", 0, -4)
+    drawer:Hide()
+    panel.drawer = drawer
+
+    moreBtn:SetScript("OnClick", function()
+        filterOpen = not filterOpen
+        drawer:SetShown(filterOpen)
+        panel:UpdateListAnchor()
+    end)
+
+    local searchBox = UI.CreateEditBox(drawer, 180, 22, L.SEARCH_BOX_PLACEHOLDER)
+    searchBox:SetPoint("TOPLEFT", 10, -7)
+    searchBox:SetScript("OnTextChanged", function(self)
+        filters.searchText = self:GetText() or ""
+        if self._placeholder then self._placeholder:SetShown(filters.searchText == "") end
+        SLFG.RebuildFilteredResults()
+    end)
+
+    local minLvl = UI.CreateEditBox(drawer, 48, 22, L.LEVEL_MIN, true)
+    minLvl:SetPoint("LEFT", searchBox, "RIGHT", 10, 0)
+    minLvl:SetScript("OnTextChanged", function(self)
+        filters.minLevel = tonumber(self:GetText()) or 0
+        if self._placeholder then self._placeholder:SetShown(self:GetText() == "") end
+        SLFG.RebuildFilteredResults()
+    end)
+
+    local maxLvl = UI.CreateEditBox(drawer, 48, 22, L.LEVEL_MAX, true)
+    maxLvl:SetPoint("LEFT", minLvl, "RIGHT", 6, 0)
+    maxLvl:SetScript("OnTextChanged", function(self)
+        filters.maxLevel = tonumber(self:GetText()) or 0
+        if self._placeholder then self._placeholder:SetShown(self:GetText() == "") end
+        SLFG.RebuildFilteredResults()
+    end)
+
+    local addonOnlyCB = UI.CreateCheckbox(drawer, L.FILTER_ADDON_ONLY, function(v)
+        filters.addonOnly = v; SLFG.RebuildFilteredResults()
+    end)
+    addonOnlyCB:SetPoint("LEFT", maxLvl, "RIGHT", 10, 0)
+    addonOnlyCB:SetChecked(filters.addonOnly)
+
+    local playstyleBtn
+    local function UpdatePlaystyleText()
+        local count, only = 0, nil
+        for _, playstyle in ipairs(SLFG.PLAYSTYLES) do
+            if filters.playstyles[playstyle.key] then
+                count, only = count + 1, playstyle
+            end
+        end
+        local text
+        if count == 0 or count == #SLFG.PLAYSTYLES then
+            text = L.PLAYSTYLE_ALL
+        elseif count == 1 then
+            text = SLFG.GetPlaystyleName(only.value)
+        else
+            text = string.format(L.PLAYSTYLES_SELECTED, count)
+        end
+        playstyleBtn:OverrideText(text)
+    end
+
+    playstyleBtn = UI.CreateWoWDropdown(drawer, 150, L.PLAYSTYLE_ALL, function(_, root)
+        for _, playstyle in ipairs(SLFG.PLAYSTYLES) do
+            root:CreateCheckbox(SLFG.GetPlaystyleName(playstyle.value), function()
+                return filters.playstyles[playstyle.key] == true
+            end, function()
+                filters.playstyles[playstyle.key] = not filters.playstyles[playstyle.key]
+                UpdatePlaystyleText()
+                SLFG.RebuildFilteredResults()
+            end)
+        end
+    end)
+    playstyleBtn:SetPoint("TOPRIGHT", drawer, "TOPRIGHT", -10, -7)
+    panel.playstyleBtn = playstyleBtn
+    UpdatePlaystyleText()
+
+    local noBossesCB
+    if mode == "GROUP" then
+        noBossesCB = UI.CreateCheckbox(drawer, L.FILTER_NO_BOSSES, function(v)
+            filters.noBossesDefeated = v; SLFG.RebuildFilteredResults()
+        end)
+        noBossesCB:SetChecked(filters.noBossesDefeated)
+    end
+
+    local resetBtn = UI.CreateWoWButton(drawer, L.BTN_RESET, 64, 20)
+    resetBtn:SetPoint("BOTTOMRIGHT", drawer, "BOTTOMRIGHT", -8, 6)
+
+    local sortBtn = UI.CreateWoWDropdown(drawer, 118,
+        GetOptionLabel(SORT_OPTIONS, "value", filters.sortBy or "distance", L.SORT_DISTANCE), function(_, root)
+        for _, opt in ipairs(SORT_OPTIONS) do
+            root:CreateRadio(opt.label, function() return (filters.sortBy or "distance") == opt.value end, function()
+                filters.sortBy = opt.value
+                panel.sortBtn:OverrideText(opt.label)
+                SLFG.RebuildFilteredResults()
+            end)
+        end
+    end)
+    sortBtn:SetPoint("RIGHT", resetBtn, "LEFT", -6, 0)
+    panel.sortBtn = sortBtn
+
+    local classBtns = {}
+    local prevCls
+    for _, cls in ipairs(CLASSES) do
+        local cb = UI.CreateClassIconToggle(drawer, cls, 24, function(v)
+            filters.classes[cls] = v; SLFG.RebuildFilteredResults()
+        end, true)
+        cb:SetFilterState(filters.classes[cls])
+        if prevCls then
+            cb:SetPoint("LEFT", prevCls, "RIGHT", 4, 0)
+        else
+            cb:SetPoint("BOTTOMLEFT", 10, 6)
+        end
+        classBtns[#classBtns + 1] = cb
+        prevCls = cb
+    end
+    if noBossesCB then
+        noBossesCB:SetPoint("LEFT", prevCls, "RIGHT", 12, 0)
+    end
+
+    resetBtn:SetScript("OnClick", function()
+        filters.activityIDs = {}
+        filters.roles = { TANK = false, HEALER = false, DAMAGER = false }
+        filters.sameLanguageOnly = false
+        filters.languages = {}
+        langBtn:OverrideText(L.LANG_ALL)
+        filters.sortBy = "distance"
+        sortBtn:OverrideText(L.SORT_DISTANCE)
+        filters.maxMeters = 0
+        filters.minLevel = 0
+        filters.maxLevel = 0
+        filters.classes = {}
+        filters.playstyles = {}
+        filters.addonOnly = false
+        filters.noBossesDefeated = false
+        filters.searchText = ""
+        tBtn:SetFilterState(false); hBtn:SetFilterState(false); dBtn:SetFilterState(false)
+        addonOnlyCB:SetChecked(false)
+        if noBossesCB then noBossesCB:SetChecked(false) end
+        for _, cb in ipairs(classBtns) do cb:SetFilterState(false) end
+        searchBox:SetText(""); minLvl:SetText(""); maxLvl:SetText("")
+        actBtn:OverrideText(L.ALL_ACTIVITIES)
+        UpdatePlaystyleText()
+        distBtn:OverrideText(L.DISTANCE_ALL)
+        SLFG.RebuildFilteredResults()
+    end)
+
+    -- 3. Dark Marble Results Well
+    local well, sf, scrollChild, emptyText = UI.CreateMarbleScrollList(panel)
+    local loadingText = well:CreateFontString(nil, "OVERLAY", "GameFontHighlightLarge")
+    loadingText:SetPoint("CENTER", well, "CENTER", 0, 0)
+    loadingText:Hide()
+    local loadingTicker
+    local loadingFrames = { "|", "/", "-", "\\" }
+    local loadingFrameIndex = 0
+
+    local function StopLoadingAnimation()
+        if loadingTicker then
+            loadingTicker:Cancel()
+            loadingTicker = nil
+        end
+        loadingText:Hide()
+    end
+
+    local function StartLoadingAnimation()
+        if loadingTicker then return end
+        loadingFrameIndex = 0
+        loadingText:Show()
+        loadingTicker = C_Timer.NewTicker(0.18, function()
+            loadingFrameIndex = (loadingFrameIndex % #loadingFrames) + 1
+            loadingText:SetText(L.SEARCHING .. " " .. loadingFrames[loadingFrameIndex])
+        end)
+        loadingText:SetText(L.SEARCHING .. " " .. loadingFrames[1])
+    end
+
+    -- 4. Slim Bottom Bar (Quick Apply Role + Note + Result Count)
+    local bottomBar = CreateFrame("Frame", nil, panel)
+    bottomBar:SetHeight(26)
+    bottomBar:SetPoint("BOTTOMLEFT", 0, 0)
+    bottomBar:SetPoint("BOTTOMRIGHT", 0, 0)
+
+    local applyNoteBox
+    if mode == "GROUP" then
+        local lbl = bottomBar:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+        lbl:SetPoint("LEFT", 4, 0)
+        lbl:SetText(L.MY_APPLY_ROLES)
+
+        local myT = UI.CreateRoleIconToggle(bottomBar, "TANK", 22, function(v) cdb.myRoles.TANK = v end, L.ROLE_TANK)
+        myT:SetPoint("LEFT", lbl, "RIGHT", 6, 0)
+        myT:SetChecked(cdb.myRoles.TANK)
+
+        local myH = UI.CreateRoleIconToggle(bottomBar, "HEALER", 22, function(v) cdb.myRoles.HEALER = v end, L.ROLE_HEALER)
+        myH:SetPoint("LEFT", myT, "RIGHT", 3, 0)
+        myH:SetChecked(cdb.myRoles.HEALER)
+
+        local myD = UI.CreateRoleIconToggle(bottomBar, "DAMAGER", 22, function(v) cdb.myRoles.DAMAGER = v end, L.ROLE_DAMAGER)
+        myD:SetPoint("LEFT", myH, "RIGHT", 3, 0)
+        myD:SetChecked(cdb.myRoles.DAMAGER)
+
+        applyNoteBox = UI.CreateEditBox(bottomBar, 260, 20, L.APPLY_NOTE_PLACEHOLDER)
+        applyNoteBox:SetPoint("LEFT", myD, "RIGHT", 10, 0)
+    end
+
+    local countText = bottomBar:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    countText:SetPoint("RIGHT", -4, 0)
+
+    local autoRefreshCB = UI.CreateCheckbox(bottomBar, L.AUTO_REFRESH, function(enabled)
+        filters.autoRefresh = enabled
+        if enabled then
+            StartAutoRefresh()
+            SLFG.ExecuteSearch(mode, filters)
+        else
+            StopAutoRefresh()
+        end
+    end)
+    autoRefreshCB:SetPoint("RIGHT", countText, "LEFT", -220, 0)
+    autoRefreshCB:SetChecked(filters.autoRefresh == true)
+
+    function panel:UpdateListAnchor()
+        local topAnchor = drawer:IsShown() and drawer or toolbar
+        well:ClearAllPoints()
+        well:SetPoint("TOPLEFT", topAnchor, "BOTTOMLEFT", 0, -4)
+        well:SetPoint("BOTTOMRIGHT", bottomBar, "TOPRIGHT", 0, 4)
+    end
+    panel:UpdateListAnchor()
+
+    local roleButtons = { TANK = tBtn, HEALER = hBtn, DAMAGER = dBtn }
+    categoryPicker = CreateFrame("Frame", nil, panel, "BackdropTemplate")
+    categoryPicker:SetAllPoints(panel)
+    categoryPicker:SetFrameLevel(panel:GetFrameLevel() + 5)
+    categoryPicker:EnableMouse(true)
+    categoryPicker:SetBackdrop({
+        bgFile = "Interface\\Buttons\\WHITE8X8",
+        edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
+        edgeSize = 12,
+        insets = { left = 3, right = 3, top = 3, bottom = 3 },
+    })
+    categoryPicker:SetBackdropColor(0.055, 0.045, 0.035, 0.98)
+    categoryPicker:SetBackdropBorderColor(0.58, 0.39, 0.12, 1)
+
+    local pickerTitle = categoryPicker:CreateFontString(nil, "ARTWORK", "GameFontNormalLarge")
+    pickerTitle:SetPoint("TOP", categoryPicker, "TOP", 0, -14)
+    pickerTitle:SetText(mode == "GROUP" and L.TAB_FIND_GROUPS or L.TAB_FIND_PLAYERS)
+    pickerTitle:SetTextColor(1, 0.82, 0)
+
+    local roleStrip = CreateFrame("Frame", nil, categoryPicker, "BackdropTemplate")
+    roleStrip:SetPoint("TOPLEFT", categoryPicker, "TOPLEFT", 8, -38)
+    roleStrip:SetPoint("TOPRIGHT", categoryPicker, "TOPRIGHT", -8, -38)
+    roleStrip:SetHeight(52)
+    roleStrip:SetBackdrop({
+        bgFile = "Interface\\Buttons\\WHITE8X8",
+        edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
+        edgeSize = 10,
+        insets = { left = 3, right = 3, top = 3, bottom = 3 },
+    })
+    roleStrip:SetBackdropColor(0.12, 0.09, 0.06, 1)
+    roleStrip:SetBackdropBorderColor(0.31, 0.23, 0.12, 1)
+
+    local prevRoleButton
+    for _, role in ipairs({ "TANK", "HEALER", "DAMAGER" }) do
+        local roleKey = role
+        local roleButton = UI.CreateRoleIconToggle(roleStrip, roleKey, 40, function(state)
+            filters.roles[roleKey] = state or false
+            roleButtons[roleKey]:SetFilterState(state)
+            SLFG.RebuildFilteredResults()
+        end, roleKey == "TANK" and L.ROLE_TANK or (roleKey == "HEALER" and L.ROLE_HEALER or L.ROLE_DAMAGER), true)
+        if prevRoleButton then
+            roleButton:SetPoint("LEFT", prevRoleButton, "RIGHT", 28, 0)
+        else
+            roleButton:SetPoint("CENTER", roleStrip, "CENTER", -68, 0)
+        end
+        roleButton:SetFilterState(filters.roles[role])
+        prevRoleButton = roleButton
+    end
+
+    local cardColors = {
+        dungeon = { 0.19, 0.13, 0.07 },
+        raid = { 0.24, 0.075, 0.035 },
+        quest = { 0.27, 0.17, 0.07 },
+        battleground = { 0.15, 0.19, 0.07 },
+        custom = { 0.055, 0.19, 0.11 },
+        default = { 0.16, 0.12, 0.08 },
+    }
+
+    local function GetCategoryColor(category)
+        local name = string.lower(category.label)
+        if category.id == 2 or name:find("dungeon") or name:find("verlies") then return cardColors.dungeon end
+        if category.id == 114 or name:find("raid") or name:find("schlachtzug") then return cardColors.raid end
+        if name:find("quest") or name:find("zone") or name:find("gebiet") then return cardColors.quest end
+        if name:find("battleground") or name:find("schlachtfeld") then return cardColors.battleground end
+        if name:find("custom") or name:find("benutzer") then return cardColors.custom end
+        return cardColors.default
+    end
+
+    for index, category in ipairs(GetAvailableCategories()) do
+        local categoryData = category
+        local cardIndex = index
+        local button = CreateFrame("Button", nil, categoryPicker, "BackdropTemplate")
+        button:SetHeight(44)
+        button:SetPoint("TOPLEFT", categoryPicker, "TOPLEFT", 12, -100 - ((cardIndex - 1) * 51))
+        button:SetPoint("TOPRIGHT", categoryPicker, "TOPRIGHT", -12, -100 - ((cardIndex - 1) * 51))
+        button:SetBackdrop({
+            bgFile = "Interface\\Buttons\\WHITE8X8",
+            edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
+            edgeSize = 10,
+            insets = { left = 3, right = 3, top = 3, bottom = 3 },
+        })
+        local color = GetCategoryColor(categoryData)
+        button:SetBackdropColor(color[1], color[2], color[3], 1)
+        button:SetBackdropBorderColor(0.36, 0.27, 0.14, 1)
+
+        local categoryChoices = SLFG.GetActivityChoices(categoryData.id)
+        local icon = button:CreateFontString(nil, "ARTWORK", "GameFontNormalLarge")
+        icon:SetPoint("LEFT", button, "LEFT", 12, 0)
+        icon:SetWidth(42)
+        icon:SetJustifyH("CENTER")
+        if categoryChoices[1] then
+            icon:SetText(SLFG.GetActivityIconMarkup(categoryChoices[1].id, 36))
+        end
+
+        local label = button:CreateFontString(nil, "ARTWORK", "GameFontNormalLarge")
+        label:SetPoint("LEFT", icon, "RIGHT", 8, 0)
+        label:SetPoint("RIGHT", button, "RIGHT", -10, 0)
+        label:SetJustifyH("LEFT")
+        label:SetText(categoryData.label)
+        label:SetTextColor(1, 0.82, 0)
+
+        button:SetScript("OnEnter", function(self)
+            self:SetBackdropColor(math.min(color[1] + 0.07, 1), math.min(color[2] + 0.07, 1), math.min(color[3] + 0.07, 1), 1)
+            self:SetBackdropBorderColor(0.83, 0.63, 0.25, 1)
+        end)
+        button:SetScript("OnLeave", function(self)
+            self:SetBackdropColor(color[1], color[2], color[3], 1)
+            self:SetBackdropBorderColor(0.36, 0.27, 0.14, 1)
+        end)
+        button:SetScript("OnClick", function()
+            filters.categoryID = categoryData.id
+            filters.activityIDs = {}
+            EnsurePlayerActivitySelected()
+            catBtn:SetText(categoryData.label)
+            UpdateActText()
+            categoryPicker:Hide()
+            SLFG.RebuildFilteredResults()
+        end)
+    end
+
+    local pickerBackButton = UI.CreateWoWButton(categoryPicker, L.BTN_BACK, 126, 28)
+    pickerBackButton:SetPoint("BOTTOMLEFT", categoryPicker, "BOTTOMLEFT", 14, 10)
+    pickerBackButton:SetScript("OnClick", function() categoryPicker:Hide() end)
+
+    local pickerListingButton = UI.CreateWoWButton(categoryPicker, L.TAB_LISTING, 126, 28)
+    pickerListingButton:SetPoint("BOTTOMRIGHT", categoryPicker, "BOTTOMRIGHT", -14, 10)
+    pickerListingButton:SetScript("OnClick", function()
+        categoryPicker:Hide()
+        SLFG.SelectTab(4)
+    end)
+
+    categoryPicker:Hide()
+
+    -- 5. Pooled Visual Rows (54px)
+    local rowPool = {}
+    local ROW_H = 54
+    local MEMBER_ICON_SIZE = mode == "GROUP" and 32 or 20
+    local MEMBER_SLOT_SPACING = mode == "GROUP" and 42 or 23
+    local MEMBER_TEXT_RIGHT_OFFSET = mode == "GROUP" and 450 or 334
+    local renderGeneration = 0
+
+    local function IsLargeGroup(entry)
+        return (entry.maxMembers or 5) > 5 or (entry.numMembers or 1) > 5
+    end
+
+    local function FormatMemberDistance(meters, status)
+        if status == "inside" then return "0m" end
+        if type(meters) ~= "number" then return "" end
+
+        local prefix = status == "approx" and "~" or ""
+        if meters >= 1000 then
+            return string.format("%s%.1fk", prefix, meters / 1000)
+        end
+        return string.format("%s%dm", prefix, math.floor(meters + 0.5))
+    end
+
+    local memberDistanceLabels = {}
+
+    local function AddMemberDistancesToTooltip(tooltip, entry)
+        for _, label in pairs(memberDistanceLabels) do
+            label:Hide()
+        end
+        if mode ~= "GROUP" or not IsLargeGroup(entry) or not entry.members or #entry.members == 0 then
+            return
+        end
+
+        local membersByName = {}
+        for _, member in ipairs(entry.members) do
+            local key = SLFG.CanonicalKey(member.name)
+            if key then membersByName[key] = member end
+        end
+        if not next(membersByName) then return end
+
+        local function Visit(frame, depth)
+            if not frame or depth > 5 or not frame.GetRegions then return end
+            local regions = { frame:GetRegions() }
+            for _, region in ipairs(regions) do
+                if region.GetObjectType and region:GetObjectType() == "FontString" then
+                    local text = region:GetText()
+                    if type(text) == "string" then
+                        text = text:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", "")
+                        local member = membersByName[SLFG.CanonicalKey(text)]
+                        local distanceText = member and FormatMemberDistance(member.distMeters, member.distStatus)
+                        if distanceText and distanceText ~= "" then
+                            local nameLeft = region:GetLeft()
+                            local icon, iconLeft
+                            local function CheckIcon(candidate)
+                                if candidate.GetObjectType and candidate:GetObjectType() == "Texture"
+                                    and candidate.IsShown and candidate:IsShown() then
+                                    local left = candidate:GetLeft()
+                                    local width = candidate:GetWidth()
+                                    if type(left) == "number" and type(nameLeft) == "number"
+                                        and left > nameLeft and type(width) == "number"
+                                        and width >= 8 and width <= 32 and (not iconLeft or left > iconLeft) then
+                                        icon, iconLeft = candidate, left
+                                    end
+                                end
+                            end
+
+                            for _, candidate in ipairs(regions) do CheckIcon(candidate) end
+                            if frame.GetChildren then
+                                for _, child in ipairs({ frame:GetChildren() }) do
+                                    if child.GetRegions then
+                                        for _, candidate in ipairs({ child:GetRegions() }) do CheckIcon(candidate) end
+                                    end
+                                end
+                            end
+
+                            if icon then
+                                local label = memberDistanceLabels[frame]
+                                if not label then
+                                    label = frame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+                                    memberDistanceLabels[frame] = label
+                                end
+                                local red, green, blue = SLFG.DistanceColor(member.distMeters, member.distStatus)
+                                label:SetTextColor(red, green, blue)
+                                label:SetText(distanceText)
+                                label:ClearAllPoints()
+                                label:SetWordWrap(false)
+                                local textWidth = label:GetStringWidth() + 2
+                                local tooltipRight = tooltip:GetRight()
+                                local iconRight = icon:GetRight()
+                                local iconLeft = icon:GetLeft()
+                                local nameLeft = region:GetLeft()
+                                local nameRight = type(nameLeft) == "number"
+                                    and nameLeft + region:GetStringWidth() or nil
+                                local rightSpace = type(tooltipRight) == "number"
+                                    and type(iconRight) == "number"
+                                    and tooltipRight - iconRight - 8 or 0
+                                if rightSpace >= textWidth then
+                                    label:SetPoint("LEFT", icon, "RIGHT", 3, 0)
+                                    label:SetWidth(textWidth)
+                                    label:SetJustifyH("LEFT")
+                                    label:Show()
+                                else
+                                    local leftSpace = type(iconLeft) == "number"
+                                        and type(nameRight) == "number"
+                                        and iconLeft - nameRight - 6 or 0
+                                    if leftSpace >= textWidth then
+                                        label:SetPoint("RIGHT", icon, "LEFT", -3, 0)
+                                        label:SetWidth(textWidth)
+                                        label:SetJustifyH("RIGHT")
+                                        label:Show()
+                                    else
+                                        label:Hide()
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+
+            if frame.GetChildren then
+                for _, child in ipairs({ frame:GetChildren() }) do Visit(child, depth + 1) end
+            end
+        end
+
+        Visit(tooltip, 0)
+    end
+
+    local function GetRow(i)
+        if rowPool[i] then return rowPool[i] end
+        local r = CreateFrame("Button", nil, scrollChild)
+        r:SetHeight(ROW_H)
+        r:SetPoint("TOPLEFT", 0, -(i - 1) * (ROW_H + 2))
+        r:SetPoint("TOPRIGHT", 0, -(i - 1) * (ROW_H + 2))
+
+        local bg = r:CreateTexture(nil, "BACKGROUND")
+        bg:SetAllPoints()
+        bg:SetColorTexture(1, 1, 1, (i % 2 == 0) and 0.04 or 0.02)
+
+        local hl = r:CreateTexture(nil, "HIGHLIGHT")
+        hl:SetAllPoints()
+        hl:SetColorTexture(1, 0.85, 0.3, 0.08)
+
+        -- Left Emblem (34x34 Class Crest + Crown + Direct Badge)
+        r.crest = r:CreateTexture(nil, "ARTWORK")
+        r.crest:SetSize(32, 32)
+        r.crest:SetPoint("LEFT", 8, 0)
+
+        r.crown = r:CreateTexture(nil, "OVERLAY")
+        r.crown:SetAtlas(UI.ATLAS.CROWN, false)
+        r.crown:SetSize(14, 10)
+        if mode == "GROUP" then
+            r.crown:SetPoint("TOPLEFT", r, "TOPLEFT", 4, -3)
+        else
+            r.crown:SetPoint("TOPLEFT", r.crest, "TOPLEFT", -3, 3)
+        end
+
+        r.direct = r:CreateTexture(nil, "OVERLAY")
+        r.direct:SetTexture(UI.TEX.DIRECT)
+        r.direct:SetSize(15, 15)
+        r.direct:SetPoint("BOTTOMRIGHT", r.crest, "BOTTOMRIGHT", 3, -3)
+
+        -- Right Action Buttons
+        r.btnMain = UI.CreateWoWButton(r, L.BTN_APPLY, 82, 24)
+        r.btnMain:SetPoint("RIGHT", -34, 0)
+
+        r.btnSub = UI.CreateIconActionButton(r, 26, 24, UI.ATLAS.CHAT, false, L.BTN_WHISPER)
+        r.btnSub:SetPoint("RIGHT", -6, 0)
+        UI.RegisterActionButton(r.btnMain)
+        UI.RegisterActionButton(r.btnSub)
+
+        -- Flag + GPS Distance Column
+        r.flag = r:CreateTexture(nil, "ARTWORK")
+        r.flag:SetSize(22, 15)
+
+        r.langUnknown = CreateFrame("Button", nil, r)
+        r.langUnknown:SetSize(14, 14)
+        r.langUnknown:SetPoint("LEFT", r.flag, "RIGHT", 3, 0)
+        r.langUnknown:Hide()
+
+        local langUnknownCircle = r.langUnknown:CreateTexture(nil, "ARTWORK")
+        langUnknownCircle:SetAllPoints()
+        langUnknownCircle:SetTexture("Interface\\Buttons\\WHITE8X8")
+        langUnknownCircle:SetVertexColor(1, 0.82, 0)
+        local langUnknownMask = r.langUnknown:CreateMaskTexture()
+        langUnknownMask:SetAllPoints(langUnknownCircle)
+        langUnknownMask:SetTexture("Interface\\CHARACTERFRAME\\TempPortraitAlphaMask", "CLAMPTOBLACKADDITIVE", "CLAMPTOBLACKADDITIVE")
+        langUnknownCircle:AddMaskTexture(langUnknownMask)
+
+        r.langUnknown.text = r.langUnknown:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+        r.langUnknown.text:SetPoint("CENTER", 0, 0)
+        r.langUnknown.text:SetText("!")
+        r.langUnknown.text:SetTextColor(0, 0, 0)
+        r.langUnknown.text:SetShadowOffset(0, 0)
+        r.langUnknown:SetScript("OnEnter", function(self)
+            GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+            GameTooltip:SetText(L.LANG_UNCERTAIN_TITLE, 1, 0.82, 0)
+            GameTooltip:AddLine(r.langTooltipSource or L.LANG_UNCERTAIN_UNKNOWN, 1, 1, 1, true)
+            GameTooltip:Show()
+        end)
+        r.langUnknown:SetScript("OnLeave", GameTooltip_Hide)
+
+        r.pin = r:CreateTexture(nil, "ARTWORK")
+        r.pin:SetTexture(UI.TEX.PIN)
+        r.pin:SetSize(13, 13)
+        r.pin:SetPoint("BOTTOMRIGHT", -186, 10)
+
+        r.dist = r:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        r.dist:SetPoint("LEFT", r.pin, "RIGHT", 3, 0)
+        r.flag:SetPoint("BOTTOMLEFT", r.pin, "TOPLEFT", 6, 3)
+
+        -- Visual Slots (5 member icons OR 3 raid role counts)
+        r.slots = {}
+        for k = 1, 5 do
+            local s = r:CreateTexture(nil, "ARTWORK")
+            s:SetSize(MEMBER_ICON_SIZE, MEMBER_ICON_SIZE)
+            s:SetPoint("RIGHT", r, "RIGHT", -212 - (5 - k) * MEMBER_SLOT_SPACING, mode == "GROUP" and 4 or 0)
+            local roleMicro = r:CreateTexture(nil, "OVERLAY")
+            roleMicro:SetSize(mode == "GROUP" and 16 or 10, mode == "GROUP" and 16 or 10)
+            roleMicro:SetPoint("BOTTOMRIGHT", s, "BOTTOMRIGHT", 2, -2)
+            local distance = r:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+            distance:SetPoint("TOP", s, "BOTTOM", 0, -1)
+            distance:SetWidth(MEMBER_SLOT_SPACING)
+            distance:SetJustifyH("CENTER")
+            distance:SetWordWrap(false)
+            distance:Hide()
+            r.slots[k] = { icon = s, role = roleMicro, distance = distance }
+        end
+
+        r.memberDistanceLabel = r:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+        r.memberDistanceLabel:SetPoint("RIGHT", r.slots[1].distance, "LEFT", -3, 0)
+        r.memberDistanceLabel:SetWidth(58)
+        r.memberDistanceLabel:SetJustifyH("RIGHT")
+        r.memberDistanceLabel:SetText("Distance:")
+        r.memberDistanceLabel:Hide()
+
+        r.raidCounts = r:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        r.raidCounts:SetPoint("RIGHT", r, "RIGHT", -396, 0)
+        r.raidRoleCounts = {}
+        local roleOrder = { "TANK", "HEALER", "DAMAGER" }
+        for i, role in ipairs(roleOrder) do
+            local slot = CreateFrame("Frame", nil, r)
+            slot:SetSize(46, 32)
+            slot:SetPoint("RIGHT", r, "RIGHT", -214 - (3 - i) * 48, 0)
+            slot.icon = slot:CreateTexture(nil, "ARTWORK")
+            slot.icon:SetAtlas(UI.ROLE_LARGE_ATLAS[role], false)
+            slot.icon:SetSize(MEMBER_ICON_SIZE, MEMBER_ICON_SIZE)
+            slot.icon:SetPoint("LEFT", 0, 0)
+            slot.count = slot:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+            slot.count:SetPoint("LEFT", slot.icon, "RIGHT", 1, 0)
+            r.raidRoleCounts[role] = slot
+        end
+
+        -- Text Block (clamped left of slots)
+        r.skull = r:CreateTexture(nil, "ARTWORK")
+        r.skull:SetAtlas(UI.ATLAS.SKULL, false)
+        r.skull:SetSize(14, 14)
+        if mode == "GROUP" then
+            r.skull:SetPoint("TOPLEFT", r, "TOPLEFT", 24, -6)
+        else
+            r.skull:SetPoint("TOPLEFT", r.crest, "TOPRIGHT", 10, -6)
+        end
+
+        r.title = r:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+        r.title:SetJustifyH("LEFT")
+        r.title:SetWordWrap(false)
+        if mode == "GROUP" then
+            r.title:SetPoint("TOPLEFT", r, "TOPLEFT", 24, -6)
+        else
+            r.title:SetPoint("TOPLEFT", r.crest, "TOPRIGHT", 10, -6)
+        end
+        r.title:SetPoint("RIGHT", r, "RIGHT", -MEMBER_TEXT_RIGHT_OFFSET, 0)
+
+        r.noteIcon = r:CreateTexture(nil, "ARTWORK")
+        r.noteIcon:SetTexture(UI.TEX.NOTE)
+        r.noteIcon:SetSize(12, 11)
+        if mode == "GROUP" then
+            r.noteIcon:SetPoint("TOPLEFT", r, "TOPLEFT", 8, -25)
+        else
+            r.noteIcon:SetPoint("TOPLEFT", r.crest, "TOPRIGHT", 10, -24)
+        end
+
+        r.note = r:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+        r.note:SetJustifyH("LEFT")
+        if mode == "GROUP" then
+            r.note:SetJustifyV("TOP")
+            r.note:SetWordWrap(true)
+            r.note:SetMaxLines(2)
+            r.note:SetHeight(24)
+            r.note:SetPoint("TOPLEFT", r.noteIcon, "TOPRIGHT", 4, -1)
+            r.note:SetPoint("RIGHT", r, "RIGHT", -(MEMBER_TEXT_RIGHT_OFFSET + 50), 0)
+        else
+            r.note:SetWordWrap(false)
+            r.note:SetPoint("TOPLEFT", r.noteIcon, "TOPRIGHT", 4, -1)
+            r.note:SetPoint("RIGHT", r, "RIGHT", -MEMBER_TEXT_RIGHT_OFFSET, 0)
+        end
+
+        -- Hover Tooltip (native Blizzard listing tooltip when available)
+        r:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+        r:SetScript("OnClick", function(self, button)
+            if button == "RightButton" and self._entry then
+                UI.ShowEntryContextMenu(self, self._entry, mode)
+            end
+        end)
+        r:SetScript("OnEnter", function(self)
+            local e = self._entry
+            if not e then return end
+            local showMemberDistances = mode == "GROUP" and IsLargeGroup(e)
+            if e.resultID and LFGBrowseSearchEntryTooltip and LFGBrowseSearchEntryTooltip_UpdateAndShow then
+                local info = C_LFGList.GetSearchResultInfo(e.resultID)
+                if info and SLFG.IsAccessible(info.comment) then
+                    local ok = pcall(LFGBrowseSearchEntryTooltip_UpdateAndShow, LFGBrowseSearchEntryTooltip, e.resultID)
+                    if ok then
+                        LFGBrowseSearchEntryTooltip:ClearAllPoints()
+                        LFGBrowseSearchEntryTooltip:SetPoint("TOPLEFT", self, "TOPRIGHT", 8, 38)
+                        AddMemberDistancesToTooltip(LFGBrowseSearchEntryTooltip, e)
+                        if showMemberDistances then
+                            LFGBrowseSearchEntryTooltip:Show()
+                        end
+                        return
+                    end
+                end
+            end
+            GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+            local cr, cg, cb = SLFG.ClassColor(e.classFile)
+            GameTooltip:AddLine(e.leaderName or "?", cr, cg, cb)
+            if e.activityName and e.activityName ~= "" then
+                local activityID = e.activityIDs and e.activityIDs[1]
+                GameTooltip:AddLine(SLFG.GetActivityIconMarkup(activityID) .. e.activityName, 1, 0.82, 0, true)
+            end
+            if e.note and e.note ~= "" then
+                GameTooltip:AddLine(e.note, 0.9, 0.9, 0.9, true)
+            end
+            GameTooltip:AddLine(" ")
+            GameTooltip:AddDoubleLine(L.BADGE_ADDON .. ":", e.isAddonUser and L.BADGE_ADDON_TIP or L.BADGE_BLIZZ, 0.6, 0.6, 0.6, e.isAddonUser and 0 or 0.7, e.isAddonUser and 0.85 or 0.7, e.isAddonUser and 0.65 or 0.7)
+            local distStr = SLFG.FormatDistance(e.distMeters, e.distStatus)
+            local distTip = (e.distStatus == "exact") and string.format(L.DIST_EXACT_TIP, e.activityName or "")
+                or (e.distStatus == "approx" and string.format(L.DIST_APPROX_TIP, e.activityName or "") or distStr)
+            GameTooltip:AddDoubleLine(distStr, distTip, 0.9, 0.9, 0.9, 0.6, 0.6, 0.6)
+            if e.bossesDefeated and #e.bossesDefeated > 0 then
+                GameTooltip:AddLine(" ")
+                GameTooltip:AddLine(L.BOSSES_DEFEATED .. " " .. table.concat(e.bossesDefeated, ", "), 1, 0.35, 0.35, true)
+            end
+            AddMemberDistancesToTooltip(GameTooltip, e)
+            GameTooltip:Show()
+        end)
+        r:SetScript("OnLeave", function()
+            if LFGBrowseSearchEntryTooltip then LFGBrowseSearchEntryTooltip:Hide() end
+            GameTooltip:Hide()
+        end)
+
+        rowPool[i] = r
+        return r
+    end
+
+    local function RefreshRows()
+        if not panel:IsVisible() then return end
+        if SLFG.searchState.lastSearchMode ~= mode then
+            SLFG.searchState.lastSearchMode = mode
+            SLFG.RebuildFilteredResults()
+            return
+        end
+
+        renderGeneration = renderGeneration + 1
+        local currentRenderGeneration = renderGeneration
+        local function HideRows()
+            for _, row in ipairs(rowPool) do row:Hide() end
+        end
+
+        if SLFG.searchState.loading then
+            countText:SetText(string.format(L.RESULTS_COUNT, 0))
+            emptyText:Hide()
+            HideRows()
+            StartLoadingAnimation()
+            return
+        end
+
+        StopLoadingAnimation()
+        local results = SLFG.searchState.results or {}
+        countText:SetText(string.format(L.RESULTS_COUNT, #results))
+        if #results == 0 then
+            if SLFG.searchState.searching then
+                emptyText:Hide()
+                HideRows()
+                StartLoadingAnimation()
+                return
+            elseif SLFG.searchState.lockdown then
+                emptyText:SetText(L.LOCKDOWN_NOTICE)
+            else
+                emptyText:SetText(L.NO_RESULTS)
+            end
+            emptyText:Show()
+        else
+            emptyText:Hide()
+        end
+
+        HideRows()
+        if #results == 0 then return end
+
+        StartLoadingAnimation()
+        scrollChild:SetHeight(math.max(1, #results * (ROW_H + 2)))
+        scrollChild:SetWidth(math.max(450, well:GetWidth() - 34))
+
+        local render = coroutine.create(function()
+        for i, e in ipairs(results) do
+            if currentRenderGeneration ~= renderGeneration then return end
+            local r = GetRow(i)
+            r._entry = e
+
+            local atlas = UI.ClassAtlas(e.classFile)
+            if atlas then r.crest:SetAtlas(atlas, false) end
+            r.crown:SetShown(mode == "GROUP")
+            r.crest:SetShown(mode ~= "GROUP")
+            r.direct:SetShown(mode ~= "GROUP" and e.isAddonUser == true)
+
+            local hasBosses = (e.bossesDefeated and #e.bossesDefeated > 0)
+            r.skull:SetShown(hasBosses)
+            r.title:ClearAllPoints()
+            if hasBosses then
+                r.title:SetPoint("TOPLEFT", r.skull, "TOPRIGHT", 4, 0)
+            elseif mode == "GROUP" then
+                r.title:SetPoint("TOPLEFT", r, "TOPLEFT", 24, -6)
+            else
+                r.title:SetPoint("TOPLEFT", r.crest, "TOPRIGHT", 10, -6)
+            end
+            r.title:SetPoint("RIGHT", r, "RIGHT", -MEMBER_TEXT_RIGHT_OFFSET, 0)
+
+            local cr, cg, cb = SLFG.ClassColor(e.classFile)
+            local hex = string.format("%02x%02x%02x", cr * 255, cg * 255, cb * 255)
+            local specStr = (e.spec and e.spec ~= "") and (" - " .. e.spec) or ""
+            local activityID = e.activityIDs and e.activityIDs[1]
+            r.title:SetText(SLFG.GetActivityIconMarkup(activityID)
+                .. string.format("|cffffd100%s|r  |cff%s%s|r |cffaaaaaa(%d%s)|r",
+                    e.activityName or "", hex, e.leaderName or "?", e.level or 60, specStr))
+
+            local subText = (e.note and e.note ~= "") and e.note or (e.areaName or "")
+            r.noteIcon:SetShown(subText ~= "")
+            if mode == "GROUP" then
+                r.noteIcon:SetPoint("TOPLEFT", r, "TOPLEFT", 8, -25)
+            else
+                r.noteIcon:SetPoint("TOPLEFT", r.crest, "TOPRIGHT", 10, -24)
+            end
+            r.note:SetText(subText)
+
+            if e.lang then
+                r.flag:SetTexture(UI.FlagTexture(e.lang))
+                r.flag:Show()
+            else
+                r.flag:Hide()
+            end
+
+            if not e.lang or e.langUncertain then
+                r.langUnknown:Show()
+                r.langTooltipSource = e.langSource
+                    and string.format(L.LANG_UNCERTAIN_EXTERNAL, e.langSource)
+                    or L.LANG_UNCERTAIN_UNKNOWN
+            else
+                r.langUnknown:Hide()
+            end
+
+            local dr, dg, db = SLFG.DistanceColor(e.distMeters, e.distStatus)
+            r.dist:SetTextColor(dr, dg, db)
+            r.dist:SetText(SLFG.FormatDistance(e.distMeters, e.distStatus))
+            r.pin:SetShown(mode ~= "GROUP")
+            r.dist:SetShown(mode ~= "GROUP")
+
+            -- Visual Composition Slots
+            for k = 1, 5 do
+                r.slots[k].icon:Hide()
+                r.slots[k].role:Hide()
+                r.slots[k].distance:Hide()
+            end
+            r.memberDistanceLabel:Hide()
+            r.raidCounts:Hide()
+            for _, slot in pairs(r.raidRoleCounts) do slot:Hide() end
+
+            if mode == "GROUP" then
+                if not IsLargeGroup(e) then
+                    local mems = e.members or {}
+                    local hasMemberDistance = false
+                    for k = 1, 5 do
+                        local sl = r.slots[k]
+                        local m = mems[k]
+                        if m then
+                            local ca = UI.ClassAtlas(m.classFile)
+                            if ca then sl.icon:SetAtlas(ca, false) end
+                            sl.icon:Show()
+                            local ra = UI.ROLE_MICRO_ATLAS[m.role]
+                            if ra then
+                                sl.role:SetAtlas(ra, false)
+                                sl.role:Show()
+                            end
+                            local dr, dg, db = SLFG.DistanceColor(m.distMeters, m.distStatus)
+                            sl.distance:SetTextColor(dr, dg, db)
+                            local memberDistance = FormatMemberDistance(m.distMeters, m.distStatus)
+                            sl.distance:SetText(memberDistance)
+                            sl.distance:SetShown(memberDistance ~= "")
+                            if memberDistance ~= "" then hasMemberDistance = true end
+                        elseif k <= (e.numMembers or 1) then
+                            sl.icon:SetAtlas(UI.ATLAS.EMPTY_SLOT, false)
+                            sl.icon:Show()
+                        else
+                            sl.icon:SetAtlas(UI.ATLAS.EMPTY_SLOT, false)
+                            sl.icon:Show()
+                        end
+                    end
+                    r.memberDistanceLabel:SetShown(hasMemberDistance)
+                else
+                    local mc = e.memberCounts or {}
+                    r.raidCounts:SetText(string.format("%d/%d", e.numMembers or 1, math.max(e.maxMembers or 10, e.numMembers or 1)))
+                    r.raidCounts:Show()
+                    for role, slot in pairs(r.raidRoleCounts) do
+                        slot.count:SetText(tostring(tonumber(mc[role]) or 0))
+                        slot:Show()
+                    end
+                end
+
+                local myApp = SLFG.myApplications[e.leaderKey]
+                if e.isAddonUser then
+                    r.btnMain:SetText(myApp and L.BTN_APPLIED or L.BTN_APPLY)
+                    r.btnMain:ClearAllPoints()
+                    r.btnMain:SetPoint("RIGHT", -34, 0)
+                    r.btnMain:SetScript("OnClick", function()
+                        if myApp then
+                            SLFG.WithdrawApplication(e.leaderKey)
+                        else
+                            local note = applyNoteBox and applyNoteBox:GetText() or ""
+                            SLFG.ApplyToGroup(e, cdb.myRoles, e.activityIDs and e.activityIDs[1], note)
+                        end
+                    end)
+                    r.btnMain:Show()
+                    r.btnSub:Show()
+                    r.btnSub.Icon:SetAtlas(UI.ATLAS.CHAT, false)
+                    r.btnSub.Check:SetShown(SLFG.whisperedLeaders[e.leaderKey] == true)
+                    r.btnSub:SetScript("OnClick", function()
+                        SLFG.WhisperLeader(e, cdb.myRoles, e.activityIDs and e.activityIDs[1])
+                    end)
+                else
+                    r.btnMain:SetText(L.BTN_WHISPER)
+                    r.btnMain:ClearAllPoints()
+                    r.btnMain:SetPoint("RIGHT", -10, 0)
+                    r.btnMain:SetScript("OnClick", function()
+                        SLFG.WhisperLeader(e, cdb.myRoles, e.activityIDs and e.activityIDs[1])
+                    end)
+                    r.btnMain:Show()
+                    r.btnSub:Hide()
+                end
+            else
+                local roleList = {}
+                if e.roles and e.roles.TANK then roleList[#roleList + 1] = "TANK" end
+                if e.roles and e.roles.HEALER then roleList[#roleList + 1] = "HEALER" end
+                if e.roles and e.roles.DAMAGER then roleList[#roleList + 1] = "DAMAGER" end
+                for idx, rName in ipairs(roleList) do
+                    if r.slots[idx] then
+                        r.slots[idx].icon:SetAtlas(UI.ROLE_LARGE_ATLAS[rName], false)
+                        r.slots[idx].icon:Show()
+                    end
+                end
+
+                r.btnMain:SetText(L.BTN_INVITE)
+                r.btnMain:SetScript("OnClick", function()
+                    SLFG.InvitePlayer(e.whisperTarget or e.leaderName, e.leaderKey)
+                end)
+                r.btnMain:Show()
+                r.btnSub:Show()
+                if e.isAddonUser then
+                    r.btnSub.Icon:SetTexture(UI.TEX.DIRECT)
+                else
+                    r.btnSub.Icon:SetAtlas(UI.ATLAS.CHAT, false)
+                end
+                r.btnSub.Check:SetShown(e.offered == true)
+                r.btnSub:SetScript("OnClick", function()
+                    if e.isAddonUser then
+                        SLFG.PingSoloPlayer(e, e.activityIDs and e.activityIDs[1], "")
+                    else
+                        SLFG.WhisperLeader(e, cdb.myRoles, e.activityIDs and e.activityIDs[1])
+                    end
+                end)
+            end
+            if i % 4 == 0 then coroutine.yield() end
+        end
+
+        if currentRenderGeneration ~= renderGeneration then return end
+        for i = 1, #results do
+            rowPool[i]:Show()
+        end
+        StopLoadingAnimation()
+        end)
+
+        local function ContinueRender()
+            if currentRenderGeneration ~= renderGeneration then return end
+            local ok, err = coroutine.resume(render)
+            if not ok then
+                StopLoadingAnimation()
+                if type(geterrorhandler) == "function" then
+                    geterrorhandler()(err)
+                else
+                    error(err)
+                end
+                return
+            end
+            if coroutine.status(render) ~= "dead" then
+                C_Timer.After(0, ContinueRender)
+            end
+        end
+        C_Timer.After(0, ContinueRender)
+    end
+
+    function panel:OnResize()
+        scrollChild:SetWidth(math.max(450, well:GetWidth() - 34))
+    end
+
+    function panel:OnShowTab()
+        SLFG.searchState.lastSearchMode = mode
+        SLFG.RebuildFilteredResults()
+        RefreshRows()
+        if filters.autoRefresh then
+            StartAutoRefresh()
+            SLFG.ExecuteSearch(mode, filters)
+        end
+    end
+
+    panel:HookScript("OnHide", StopAutoRefresh)
+    panel:HookScript("OnHide", function()
+        renderGeneration = renderGeneration + 1
+        StopLoadingAnimation()
+    end)
+
+    SLFG:On("DUNGEON_LEVELS_SETTING_CHANGED", function()
+        local selectedActivity = filters.activityIDs and filters.activityIDs[1]
+        local selectedInfo = selectedActivity and SLFG.ACTIVITIES[selectedActivity]
+        if selectedInfo and not IsActivityVisible(selectedActivity, selectedInfo) then
+            filters.activityIDs = {}
+        end
+        UpdateActText()
+        SLFG.RebuildFilteredResults()
+    end)
+
+    SLFG:On("SEARCH_RESULTS_UPDATED", RefreshRows)
+    SLFG:On("SEARCH_RESULTS_LOADING", RefreshRows)
+    return panel
+end

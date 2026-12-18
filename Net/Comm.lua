@@ -1,0 +1,237 @@
+local addonName, SLFG = ...
+
+local PREFIX = "SLFGF1"
+SLFG.COMM_PREFIX = PREFIX
+
+local MAX_BYTES = 250
+local BURST_MAX = 4
+local REFILL_RATE = 1 / 0.35 -- ~2.85 msgs/sec
+local tokens = BURST_MAX
+local lastRefill = 0
+local outQueue = {}
+local flushTimer = nil
+local holdUntil = 0
+
+local factionChannelName = nil
+local channelWalkIndex = 1
+local channelJoined = false
+local channelPausedUntil = 0
+
+local function Now()
+    return (type(GetTime) == "function" and GetTime()) or 0
+end
+
+local function IsLocked()
+    if Now() < holdUntil then return true end
+    if type(C_ChatInfo) == "table" and type(C_ChatInfo.InChatMessagingLockdown) == "function" then
+        local ok, locked = pcall(C_ChatInfo.InChatMessagingLockdown)
+        if ok and SLFG.Readable(locked, false) == true then
+            return true
+        end
+    end
+    return false
+end
+
+local function GetMeshChannelBase()
+    local faction = (type(UnitFactionGroup) == "function" and UnitFactionGroup("player")) or "Neutral"
+    local suffix = (faction == "Alliance" and "A") or (faction == "Horde" and "H") or "N"
+    return "SLFGFNet" .. suffix
+end
+
+local function CurrentMeshChannelName()
+    local base = GetMeshChannelBase()
+    if channelWalkIndex <= 1 then return base end
+    return base .. tostring(channelWalkIndex)
+end
+
+local function HideChannelFromChatFrames(chanName)
+    if not chanName then return end
+    for i = 1, 10 do
+        local cf = _G["ChatFrame" .. i]
+        if cf and type(ChatFrame_RemoveChannel) == "function" then
+            pcall(ChatFrame_RemoveChannel, cf, chanName)
+        end
+        if type(RemoveChatWindowChannel) == "function" then
+            pcall(RemoveChatWindowChannel, i, chanName)
+        end
+    end
+end
+
+local function JoinMeshChannel()
+    if Now() < channelPausedUntil then return end
+    if type(JoinTemporaryChannel) ~= "function" and type(JoinChannelByName) ~= "function" then return end
+    local name = CurrentMeshChannelName()
+    factionChannelName = name
+    if type(JoinTemporaryChannel) == "function" then
+        pcall(JoinTemporaryChannel, name)
+    else
+        pcall(JoinChannelByName, name)
+    end
+    HideChannelFromChatFrames(name)
+end
+
+function SLFG.GetMeshChannelID()
+    if not factionChannelName or type(GetChannelName) ~= "function" then return nil end
+    local ok, id = pcall(GetChannelName, factionChannelName)
+    if ok and type(id) == "number" and id > 0 then
+        return id
+    end
+    return nil
+end
+
+local function RefillTokens()
+    local t = Now()
+    if lastRefill == 0 then lastRefill = t end
+    local dt = math.max(0, t - lastRefill)
+    tokens = math.min(BURST_MAX, tokens + dt * REFILL_RATE)
+    lastRefill = t
+end
+
+local function FlushQueue()
+    flushTimer = nil
+    if #outQueue == 0 then return end
+    if IsLocked() then
+        flushTimer = C_Timer.NewTimer(1.5, FlushQueue)
+        return
+    end
+
+    RefillTokens()
+    while #outQueue > 0 and tokens >= 1 do
+        local item = outQueue[1]
+        local target = item.target
+        if item.dist == "CHANNEL" then
+            target = SLFG.GetMeshChannelID()
+            if not target then
+                table.remove(outQueue, 1)
+                break
+            end
+        elseif item.dist == "GUILD" and (type(IsInGuild) ~= "function" or not IsInGuild()) then
+            table.remove(outQueue, 1)
+            target = false
+        elseif (item.dist == "PARTY" or item.dist == "RAID") and (type(IsInGroup) ~= "function" or not IsInGroup()) then
+            table.remove(outQueue, 1)
+            target = false
+        end
+
+        if target ~= false then
+            local ok, res = pcall(C_ChatInfo.SendAddonMessage, PREFIX, item.msg, item.dist, target)
+            local r = ok and SLFG.Readable(res, 0) or -1
+            if r == 11 then -- Chat lockdown
+                holdUntil = Now() + 2
+                break
+            elseif r == 3 or r == 8 then -- Throttled
+                if item.dist == "CHANNEL" then
+                    table.remove(outQueue, 1)
+                else
+                    item.tries = (item.tries or 0) + 1
+                    if item.tries >= 5 then table.remove(outQueue, 1) end
+                    break
+                end
+            else
+                table.remove(outQueue, 1)
+                tokens = tokens - 1
+            end
+        end
+    end
+
+    if #outQueue > 0 and not flushTimer then
+        flushTimer = C_Timer.NewTimer(0.4, FlushQueue)
+    end
+end
+
+function SLFG.SendPacket(msgType, fields, dist, target)
+    if type(C_ChatInfo) ~= "table" or type(C_ChatInfo.SendAddonMessage) ~= "function" then
+        return false
+    end
+    local parts = { msgType }
+    if type(fields) == "table" then
+        for i = 1, #fields do
+            parts[#parts + 1] = SLFG.EscapeField(fields[i])
+        end
+    end
+    local payload = table.concat(parts, "~")
+    if #payload > MAX_BYTES then
+        payload = SLFG.TruncateUTF8(payload, MAX_BYTES)
+    end
+
+    dist = dist or "CHANNEL"
+    outQueue[#outQueue + 1] = { msg = payload, dist = dist, target = target, tries = 0 }
+    if not flushTimer then
+        FlushQueue()
+    end
+    return true
+end
+
+function SLFG.BroadcastMesh(msgType, fields)
+    if SLFG.GetMeshChannelID() then
+        SLFG.SendPacket(msgType, fields, "CHANNEL")
+    end
+    if type(IsInGuild) == "function" and IsInGuild() then
+        SLFG.SendPacket(msgType, fields, "GUILD")
+    end
+    if type(IsInGroup) == "function" and IsInGroup() then
+        local ch = (type(IsInRaid) == "function" and IsInRaid()) and "RAID" or "PARTY"
+        SLFG.SendPacket(msgType, fields, ch)
+    end
+end
+
+-- Handle password-protected channel walk silently
+SLFG:RegisterWoWEvent("CHANNEL_PASSWORD_REQUEST", function(_, chanName)
+    if factionChannelName and chanName == factionChannelName then
+        if type(StaticPopup_Hide) == "function" then
+            pcall(StaticPopup_Hide, "CHAT_CHANNEL_PASSWORD")
+        end
+        if channelWalkIndex < 5 then
+            channelWalkIndex = channelWalkIndex + 1
+            C_Timer.After(1, JoinMeshChannel)
+        else
+            channelPausedUntil = Now() + 1800
+        end
+    end
+end)
+
+SLFG:RegisterWoWEvent("CHAT_MSG_CHANNEL_NOTICE", function(_, noticeType, _, _, _, _, _, _, _, chanBaseName)
+    if factionChannelName and chanBaseName == factionChannelName then
+        if noticeType == "YOU_JOINED" or noticeType == "YOU_CHANGED" then
+            channelJoined = true
+            HideChannelFromChatFrames(factionChannelName)
+        elseif noticeType == "WRONG_PASSWORD" or noticeType == "BANNED" then
+            if channelWalkIndex < 5 then
+                channelWalkIndex = channelWalkIndex + 1
+                C_Timer.After(1, JoinMeshChannel)
+            end
+        end
+    end
+end)
+
+SLFG:RegisterWoWEvent("CHAT_MSG_ADDON", function(_, prefix, message, channel, sender)
+    if prefix ~= PREFIX then return end
+    message = SLFG.ReadableStr(message)
+    sender = SLFG.ReadableStr(sender)
+    if not message or not sender then return end
+
+    local parts = {}
+    local start = 1
+    while true do
+        local pos = message:find("~", start, true)
+        if not pos then
+            parts[#parts + 1] = SLFG.UnescapeField(message:sub(start))
+            break
+        end
+        parts[#parts + 1] = SLFG.UnescapeField(message:sub(start, pos - 1))
+        start = pos + 1
+    end
+
+    local msgType = parts[1]
+    if not msgType or msgType == "" then return end
+    SLFG:Fire("COMM_PACKET", msgType, parts, channel, sender)
+end)
+
+SLFG:RegisterWoWEvent("PLAYER_ENTERING_WORLD", function()
+    if type(C_ChatInfo) == "table" and type(C_ChatInfo.RegisterAddonMessagePrefix) == "function" then
+        pcall(C_ChatInfo.RegisterAddonMessagePrefix, PREFIX)
+    end
+    if not channelJoined then
+        C_Timer.After(6, JoinMeshChannel)
+    end
+end)
