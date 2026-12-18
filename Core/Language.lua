@@ -102,16 +102,30 @@ local function NormalizePlayerKey(name)
     return key ~= "" and key or nil
 end
 
-local function FindPlayerRecord(records, wantedKey)
+local recordIndexCache = setmetatable({}, { __mode = "k" })
+local externalLangMemo = {}
+
+local function FindPlayerRecord(records, wantedKey, rawName, cleanName)
     if type(records) ~= "table" or not SLFG.IsAccessible(records) then return nil end
-    local direct = records[wantedKey]
+    local direct = (rawName and records[rawName]) or (cleanName and records[cleanName]) or records[wantedKey]
     if direct ~= nil and SLFG.IsAccessible(direct) then return direct end
-    for storedName, record in pairs(records) do
-        if type(storedName) == "string" and SLFG.IsAccessible(record)
-            and NormalizePlayerKey(storedName) == wantedKey then
-            return record
+
+    local now = (type(GetTime) == "function" and GetTime()) or 0
+    local entry = recordIndexCache[records]
+    if not entry or (now - entry.builtAt) > 60 then
+        local map = {}
+        for storedName, record in pairs(records) do
+            if type(storedName) == "string" and SLFG.IsAccessible(record) then
+                local nk = NormalizePlayerKey(storedName)
+                if nk and map[nk] == nil then
+                    map[nk] = record
+                end
+            end
         end
+        entry = { map = map, builtAt = now }
+        recordIndexCache[records] = entry
     end
+    return entry.map[wantedKey]
 end
 
 local function GetFirstLanguage(value)
@@ -123,25 +137,37 @@ function SLFG.DetectExternalLanguageWithSource(playerName, canonicalKey)
     local key = canonicalKey or NormalizePlayerKey(playerName)
     if not key then return nil, nil end
 
+    local now = (type(GetTime) == "function" and GetTime()) or 0
+    local memo = externalLangMemo[key]
+    if memo and (now - memo.at) <= 30 then
+        return memo.lang, memo.source, memo.tags, memo.uncertain
+    end
+
+    local cleanName = SLFG.SplitRealm(playerName) or playerName
+    local function Remember(lang, source, tags, uncertain)
+        externalLangMemo[key] = { lang = lang, source = source, tags = tags, uncertain = uncertain, at = now }
+        return lang, source, tags, uncertain
+    end
+
     -- Prefer explicit language declarations before popularity-based fallbacks.
     if type(_G.LangFlagDB) == "table" and SLFG.IsAccessible(_G.LangFlagDB)
        and type(_G.LangFlagDB.cache) == "table" then
-        local entry = FindPlayerRecord(_G.LangFlagDB.cache, key)
+        local entry = FindPlayerRecord(_G.LangFlagDB.cache, key, playerName, cleanName)
         if type(entry) == "table" and SLFG.IsAccessible(entry.l) then
             local first, tags = GetFirstLanguage(entry.l)
-            if first then return first, "LangFlag", tags, false end
+            if first then return Remember(first, "LangFlag", tags, false) end
         end
     end
 
     -- LanguageMarker stores one player language, which may be an inferred marker.
     if type(_G.LanguageMarkerDB) == "table" and SLFG.IsAccessible(_G.LanguageMarkerDB)
        and type(_G.LanguageMarkerDB.players) == "table" then
-        local record = FindPlayerRecord(_G.LanguageMarkerDB.players, key)
+        local record = FindPlayerRecord(_G.LanguageMarkerDB.players, key, playerName, cleanName)
         if type(record) == "table" and SLFG.IsAccessible(record.lang) then
             local first, tags = GetFirstLanguage(record.lang)
             if first then
                 local uncertain = record.source ~= "manual"
-                return first, "LanguageMarker", tags, uncertain
+                return Remember(first, "LanguageMarker", tags, uncertain)
             end
         end
     end
@@ -156,19 +182,19 @@ function SLFG.DetectExternalLanguageWithSource(playerName, canonicalKey)
         }
         local sources = { "cache", "stated", "manualOther", "sync" }
         for _, source in ipairs(sources) do
-            local record = FindPlayerRecord(cff[source], key)
+            local record = FindPlayerRecord(cff[source], key, playerName, cleanName)
             local code = type(record) == "table" and SLFG.ReadableStr(record.c)
             local tag = code and countryTag[code:upper()]
-            if tag then return tag, "ChatFlags Forever", { tag }, true end
+            if tag then return Remember(tag, "ChatFlags Forever", { tag }, true) end
         end
 
-        local guess = FindPlayerRecord(cff.guess, key)
+        local guess = FindPlayerRecord(cff.guess, key, playerName, cleanName)
         local code = type(guess) == "table" and SLFG.ReadableStr(guess.c)
         local tag = code and countryTag[code:upper()]
-        if tag then return tag, "ChatFlags Forever (estimate)", { tag }, true end
+        if tag then return Remember(tag, "ChatFlags Forever (estimate)", { tag }, true) end
     end
 
-    return nil, nil
+    return Remember(nil, nil, nil, nil)
 end
 
 function SLFG.DetectExternalLanguage(playerName, canonicalKey)

@@ -182,22 +182,48 @@ function SLFG.GetActivityChoices(categoryID)
     return choices
 end
 
+local activityNameCache = {}
+local activityMaxPlayersCache = {}
+
 function SLFG.GetActivityDisplayName(activityID)
+    if not activityID then return "" end
+    local cached = activityNameCache[activityID]
+    if cached then return cached end
     if type(C_LFGList) == "table" and type(C_LFGList.GetActivityInfoTable) == "function" then
         local ok, info = pcall(C_LFGList.GetActivityInfoTable, activityID)
         if ok and type(info) == "table" then
             if type(LFGUtil_GetActivityInfoName) == "function" then
                 local ok2, n = pcall(LFGUtil_GetActivityInfoName, info)
-                if ok2 and type(n) == "string" and n ~= "" then return n end
+                if ok2 and type(n) == "string" and n ~= "" then
+                    activityNameCache[activityID] = n
+                    return n
+                end
             end
             local sn = SLFG.ReadableStr(info.shortName)
-            if sn then return sn end
+            if sn then activityNameCache[activityID] = sn; return sn end
             local fn = SLFG.ReadableStr(info.fullName)
-            if fn then return fn end
+            if fn then activityNameCache[activityID] = fn; return fn end
         end
     end
     local act = SLFG.ACTIVITIES[activityID]
     return (act and act.name) or ("Activity " .. tostring(activityID))
+end
+
+function SLFG.GetActivityMaxPlayers(activityID)
+    if not activityID or activityID <= 0 then return 5 end
+    local cached = activityMaxPlayersCache[activityID]
+    if cached then return cached end
+    local actInfo = SLFG.ACTIVITIES[activityID]
+    local maxMembers = (actInfo and actInfo.cat == 114 and 40) or (activityID == 837 and 10) or 5
+    if type(C_LFGList) == "table" and type(C_LFGList.GetActivityInfoTable) == "function" then
+        local okAI, ai = pcall(C_LFGList.GetActivityInfoTable, activityID)
+        local m = okAI and type(ai) == "table" and SLFG.ReadableNum(ai.maxNumPlayers)
+        if m and m > 0 then
+            maxMembers = m
+            activityMaxPlayersCache[activityID] = maxMembers
+        end
+    end
+    return maxMembers
 end
 
 local activityIconCache = {}
@@ -287,9 +313,9 @@ function SLFG.GetActivityIconMarkup(activityID, size)
         local activity = SLFG.ACTIVITIES[activityID]
         local instanceID = activity and activity.inst
         if instanceID and instanceID > 0 then
-            icon = BuildDungeonFinderIcons()[instanceID]
-                or LEGACY_ACTIVITY_ICONS[instanceID]
+            icon = LEGACY_ACTIVITY_ICONS[instanceID]
                 or FOREVER_ACTIVITY_ICONS[instanceID]
+                or BuildDungeonFinderIcons()[instanceID]
         end
         activityIconCache[activityID] = icon or false
     end

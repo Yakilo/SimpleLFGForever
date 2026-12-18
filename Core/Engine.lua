@@ -197,6 +197,17 @@ function SLFG.StopOwnListing()
 end
 
 -------------------------------------------------------------------------------
+local meshRebuildTimer = nil
+local function ScheduleMeshRebuild(delay)
+    if SLFG.searchState.searching or meshRebuildTimer then return end
+    meshRebuildTimer = C_Timer.NewTimer(delay or 0.5, function()
+        meshRebuildTimer = nil
+        if not SLFG.searchState.searching then
+            SLFG.RebuildFilteredResults()
+        end
+    end)
+end
+
 -- Incoming Addon Packets Handler
 -------------------------------------------------------------------------------
 SLFG:On("COMM_PACKET", function(msgType, p, channel, sender)
@@ -221,6 +232,7 @@ SLFG:On("COMM_PACKET", function(msgType, p, channel, sender)
             instanceMapID = tonumber(p[11]) or 0,
             valid = (tonumber(p[8]) or -1) >= 0,
         }
+        local prevActive = u.listing and u.listing.active
         local active = (p[12] == "1")
         if active then
             u.listing = {
@@ -249,12 +261,14 @@ SLFG:On("COMM_PACKET", function(msgType, p, channel, sender)
             SLFG.applicants[key].pos = u.pos
             SLFG:Fire("APPLICANTS_CHANGED")
         end
-        SLFG:Fire("SEARCH_RESULTS_UPDATED")
+        if active or prevActive then
+            ScheduleMeshRebuild(1.0)
+        end
 
     elseif msgType == "DEL" then
-        if SLFG.addonUsers[key] then
+        if SLFG.addonUsers[key] and SLFG.addonUsers[key].listing then
             SLFG.addonUsers[key].listing = nil
-            SLFG:Fire("SEARCH_RESULTS_UPDATED")
+            ScheduleMeshRebuild(0.5)
         end
 
     elseif msgType == "R" then
@@ -518,6 +532,9 @@ function SLFG.ExecuteSearch(mode, filters)
     SLFG.searchState.lastSearchMode = mode or "GROUP"
     SLFG.searchState.searching = true
     SLFG.searchState.lockdown = false
+    SLFG.searchState.results = {}
+    SLFG.searchState.rebuildGeneration = (SLFG.searchState.rebuildGeneration or 0) + 1
+    SLFG:Fire("SEARCH_RESULTS_LOADING")
 
     -- Broadcast lightweight mesh refresh
     SLFG.BroadcastMesh("R", {})
@@ -543,8 +560,6 @@ function SLFG.ExecuteSearch(mode, filters)
             SLFG.RebuildFilteredResults()
         end
     end)
-
-    SLFG.RebuildFilteredResults()
 end
 
 local function MatchesFilters(entry, mode, f)
@@ -603,8 +618,7 @@ local function MatchesFilters(entry, mode, f)
                 break
             end
         end
-        if entry.generalPlaystyle ~= nil and not hasMatchingPlaystyle
-            and SLFG.GetPlaystyleName(entry.generalPlaystyle) ~= "" then
+        if not hasMatchingPlaystyle then
             return false
         end
     end
@@ -648,7 +662,7 @@ local function MatchesFilters(entry, mode, f)
                 hasIncludedRole = true
                 if mode == "GROUP" then
                     if GroupHasRole(role) then includedRoleMatches = true end
-                elseif entry.roles and entry.roles[role] then
+                elseif entry.rolesKnown ~= false and entry.roles and entry.roles[role] then
                     includedRoleMatches = true
                 end
             elseif state == "exclude" then
@@ -662,11 +676,10 @@ local function MatchesFilters(entry, mode, f)
         if hasIncludedRole and not includedRoleMatches then return false end
     end
 
-    if f.minLevel and f.minLevel > 0 and entry.level and entry.level < f.minLevel then
-        return false
-    end
-    if f.maxLevel and f.maxLevel > 0 and entry.level and entry.level > f.maxLevel then
-        return false
+    if (f.minLevel and f.minLevel > 0) or (f.maxLevel and f.maxLevel > 0) then
+        if type(entry.level) ~= "number" then return false end
+        if f.minLevel and f.minLevel > 0 and entry.level < f.minLevel then return false end
+        if f.maxLevel and f.maxLevel > 0 and entry.level > f.maxLevel then return false end
     end
 
     if type(f.classes) == "table" then
@@ -696,14 +709,16 @@ local function MatchesFilters(entry, mode, f)
             if entry.distStatus == "continent" or entry.distStatus == "unknown" then
                 return false
             end
-        elseif type(entry.distMeters) == "number" then
-            if entry.distMeters > f.maxMeters then
-                return false
-            end
+        elseif type(entry.distMeters) ~= "number" or entry.distMeters > f.maxMeters then
+            return false
         end
     end
 
     return true
+end
+
+local function GetSliceMs()
+    return (type(debugprofilestop) == "function" and debugprofilestop()) or 0
 end
 
 local function RebuildFilteredResultsNow(generation)
@@ -712,6 +727,20 @@ local function RebuildFilteredResultsNow(generation)
     local filters = (mode == "PLAYER") and cdb.playerSearchFilters or cdb.groupSearchFilters
     local myKey = SLFG.GetMyKey()
     local now = Now()
+    local sliceStart = GetSliceMs()
+
+    local function MaybeYield()
+        if (GetSliceMs() - sliceStart) >= 3.5 then
+            coroutine.yield()
+            sliceStart = GetSliceMs()
+        end
+    end
+
+    local wantedActsSet = nil
+    if filters and type(filters.activityIDs) == "table" and #filters.activityIDs > 0 then
+        wantedActsSet = {}
+        for _, wid in ipairs(filters.activityIDs) do wantedActsSet[wid] = true end
+    end
 
     local merged = {}
     local byKey = {}
@@ -723,8 +752,9 @@ local function RebuildFilteredResultsNow(generation)
         local ids = ok and (type(a) == "table" and a or b)
         if type(ids) == "table" then
             local accessibleCount = 0
-            for index, id in ipairs(ids) do
-                if index > 1 then coroutine.yield() end
+            local wantGroup = (mode == "GROUP")
+            for _, id in ipairs(ids) do
+                MaybeYield()
                 if SLFG.IsAccessible(id) then
                     local raw = SLFG.ReadableTable(C_LFGList.GetSearchResultInfo(id))
                     if raw then
@@ -735,82 +765,107 @@ local function RebuildFilteredResultsNow(generation)
                         local acts = SLFG.ReadableTable(raw.activityIDs) or {}
                         if leaderName and not isDelisted then
                             local key = SLFG.CanonicalKey(leaderName)
-                            if key and key ~= myKey then
+                            if key and key ~= myKey
+                               and not (SLFG.UI and SLFG.UI.hidden and SLFG.UI.hidden[key]) then
                                 local isGroup = (numMembers > 1)
                                 local addonUser = SLFG.addonUsers[key]
                                 if addonUser and addonUser.listing and addonUser.listing.active then
                                     isGroup = (addonUser.listing.mode == "GROUP")
                                 end
 
-                                local wantGroup = (mode == "GROUP")
-                                if isGroup == wantGroup then
+                                local matchedActs = acts
+                                if wantedActsSet then
+                                    matchedActs = {}
+                                    for _, aID in ipairs(acts) do
+                                        if wantedActsSet[aID] then
+                                            matchedActs[#matchedActs + 1] = aID
+                                        end
+                                    end
+                                end
+
+                                local actID = matchedActs[1] or acts[1] or 0
+                                local actInfo = SLFG.ACTIVITIES[actID]
+                                local catID = actInfo and actInfo.cat or 2
+                                local passEarly = (isGroup == wantGroup)
+                                    and (not wantedActsSet or #matchedActs > 0)
+                                    and (not (filters and filters.addonOnly) or addonUser ~= nil)
+                                    and (not (filters and filters.categoryID and filters.categoryID > 0) or catID == filters.categoryID)
+
+                                if passEarly then
                                     local pInfo = SLFG.ReadableTable(C_LFGList.GetSearchResultPlayerInfo(id, 1))
                                     local areaName = pInfo and SLFG.ReadableStr(pInfo.areaName)
-                                    local classFile = pInfo and SLFG.ReadableStr(pInfo.classFilename, "WARRIOR") or "WARRIOR"
-                                    local level = pInfo and SLFG.ReadableNum(pInfo.level, 60) or 60
+                                    local classFile = pInfo and SLFG.ReadableStr(pInfo.classFilename)
+                                    local level = pInfo and SLFG.ReadableNum(pInfo.level)
                                     local assignedRole = pInfo and SLFG.ReadableStr(pInfo.assignedRole)
+                                    local lfgRoles = pInfo and SLFG.ReadableTable(pInfo.lfgRoles)
 
-                                    local roles = { TANK = true, HEALER = true, DAMAGER = true }
-                                    if not isGroup and assignedRole then
+                                    local roles = { TANK = false, HEALER = false, DAMAGER = false }
+                                    local rolesKnown = false
+                                    if isGroup then
+                                        roles = { TANK = true, HEALER = true, DAMAGER = true }
+                                        rolesKnown = true
+                                    elseif lfgRoles then
+                                        roles = {
+                                            TANK = SLFG.Readable(lfgRoles.tank, false) == true,
+                                            HEALER = SLFG.Readable(lfgRoles.healer, false) == true,
+                                            DAMAGER = SLFG.Readable(lfgRoles.dps, false) == true,
+                                        }
+                                        rolesKnown = roles.TANK or roles.HEALER or roles.DAMAGER
+                                    elseif assignedRole and assignedRole ~= "" then
                                         roles = {
                                             TANK = (assignedRole == "TANK"),
                                             HEALER = (assignedRole == "HEALER"),
                                             DAMAGER = (assignedRole == "DAMAGER"),
                                         }
+                                        rolesKnown = true
                                     end
 
-                                    local actID = acts[1] or 0
-                                    local actInfo = SLFG.ACTIVITIES[actID]
-                                    local maxMembers = (actInfo and actInfo.cat == 114 and 40) or (actID == 837 and 10) or 5
-                                    if type(C_LFGList.GetActivityInfoTable) == "function" and actID > 0 then
-                                        local okAI, ai = pcall(C_LFGList.GetActivityInfoTable, actID)
-                                        local m = okAI and type(ai) == "table" and SLFG.ReadableNum(ai.maxNumPlayers)
-                                        if m and m > 0 then maxMembers = m end
-                                    end
-
+                                    local maxMembers = SLFG.GetActivityMaxPlayers(actID)
                                     local memberCounts
-                                    if type(C_LFGList.GetSearchResultMemberCounts) == "function" then
+                                    if isGroup and type(C_LFGList.GetSearchResultMemberCounts) == "function" then
                                         local okMC, mc = pcall(C_LFGList.GetSearchResultMemberCounts, id)
                                         if okMC then memberCounts = SLFG.ReadableTable(mc) end
                                     end
 
                                     local members = {}
-                                    for mi = 1, math.min(numMembers, 40) do
-                                        if mi > 1 then coroutine.yield() end
-                                        local mInfo = SLFG.ReadableTable(C_LFGList.GetSearchResultPlayerInfo(id, mi))
-                                        if mInfo then
-                                            local memberName = SLFG.ReadableStr(mInfo.name, "?")
-                                            local memberAreaName = SLFG.ReadableStr(mInfo.areaName, "")
-                                            local memberKey = SLFG.CanonicalKey(memberName)
-                                            local memberAddonUser = memberKey and SLFG.addonUsers[memberKey]
-                                            local memberDistMeters, memberDistStatus
-                                            if memberAddonUser and memberAddonUser.pos and memberAddonUser.pos.valid then
-                                                memberDistMeters, memberDistStatus = SLFG.GetDistanceToActivities(memberAddonUser.pos, acts)
-                                            else
-                                                memberDistMeters, memberDistStatus = SLFG.EstimateZoneDistanceToActivities(memberAreaName, acts)
+                                    if isGroup then
+                                        for mi = 1, math.min(numMembers, 40) do
+                                            MaybeYield()
+                                            local mInfo = SLFG.ReadableTable(C_LFGList.GetSearchResultPlayerInfo(id, mi))
+                                            if mInfo then
+                                                local memberName = SLFG.ReadableStr(mInfo.name, "?")
+                                                local memberAreaName = SLFG.ReadableStr(mInfo.areaName, "")
+                                                local memberKey = SLFG.CanonicalKey(memberName)
+                                                local memberAddonUser = memberKey and SLFG.addonUsers[memberKey]
+                                                local memberDistMeters, memberDistStatus
+                                                if memberAddonUser and memberAddonUser.pos and memberAddonUser.pos.valid then
+                                                    memberDistMeters, memberDistStatus = SLFG.GetDistanceToActivities(memberAddonUser.pos, matchedActs)
+                                                else
+                                                    memberDistMeters, memberDistStatus = SLFG.EstimateZoneDistanceToActivities(memberAreaName, matchedActs)
+                                                end
+                                                members[#members + 1] = {
+                                                    name = memberName,
+                                                    classFile = SLFG.ReadableStr(mInfo.classFilename, "WARRIOR"),
+                                                    role = SLFG.ReadableStr(mInfo.assignedRole),
+                                                    level = SLFG.ReadableNum(mInfo.level, 60),
+                                                    isLeader = SLFG.Readable(mInfo.isLeader, false),
+                                                    areaName = memberAreaName,
+                                                    distMeters = memberDistMeters,
+                                                    distStatus = memberDistStatus,
+                                                }
                                             end
-                                            members[#members + 1] = {
-                                                name = memberName,
-                                                classFile = SLFG.ReadableStr(mInfo.classFilename, "WARRIOR"),
-                                                role = SLFG.ReadableStr(mInfo.assignedRole),
-                                                level = SLFG.ReadableNum(mInfo.level, 60),
-                                                isLeader = SLFG.Readable(mInfo.isLeader, false),
-                                                areaName = memberAreaName,
-                                                distMeters = memberDistMeters,
-                                                distStatus = memberDistStatus,
-                                            }
                                         end
                                     end
 
                                     local distMeters, distStatus
                                     if addonUser and addonUser.pos and addonUser.pos.valid then
-                                        distMeters, distStatus = SLFG.GetDistanceToActivities(addonUser.pos, acts)
+                                        distMeters, distStatus = SLFG.GetDistanceToActivities(addonUser.pos, matchedActs)
                                     else
-                                        distMeters, distStatus = SLFG.EstimateZoneDistanceToActivities(areaName, acts)
+                                        distMeters, distStatus = SLFG.EstimateZoneDistanceToActivities(areaName, matchedActs)
                                     end
 
                                     local bosses
-                                    if type(C_LFGList.GetSearchResultEncounterInfo) == "function" then
+                                    if isGroup and type(C_LFGList.GetSearchResultEncounterInfo) == "function" then
                                         local okEnc, enc = pcall(C_LFGList.GetSearchResultEncounterInfo, id)
                                         if okEnc then bosses = SLFG.ReadableTable(enc) end
                                     end
@@ -842,15 +897,16 @@ local function RebuildFilteredResultsNow(generation)
                                         maxMembers = maxMembers,
                                         memberCounts = memberCounts,
                                         members = members,
-                                        activityIDs = acts,
+                                        activityIDs = matchedActs,
                                         generalPlaystyle = (addonUser and addonUser.listing
                                             and SLFG.IsPlaystyle(addonUser.listing.generalPlaystyle)
                                             and addonUser.listing.generalPlaystyle)
                                             or SLFG.ReadableNum(raw.generalPlaystyle),
-                                        categoryID = actInfo and actInfo.cat or 2,
+                                        categoryID = catID,
                                         activityName = SLFG.GetActivityDisplayName(actID),
                                         note = SLFG.ReadableStr(raw.comment, ""),
                                         roles = (addonUser and addonUser.listing and addonUser.listing.roles) or roles,
+                                        rolesKnown = (addonUser and addonUser.listing and addonUser.listing.roles ~= nil) or rolesKnown,
                                         lang = lang,
                                         languages = languages or (lang and { lang }) or {},
                                         langSource = langSource,
@@ -877,33 +933,39 @@ local function RebuildFilteredResultsNow(generation)
     end
 
     -- 2. Merge Simple LFG Forever Mesh Listings (for players not in Blizzard LFG)
-    local meshIndex = 0
     for key, u in pairs(SLFG.addonUsers) do
-        meshIndex = meshIndex + 1
-        if meshIndex > 1 then coroutine.yield() end
+        MaybeYield()
         if (now - (u.seenAt or 0)) > PRUNE_TTL then
             SLFG.addonUsers[key] = nil
         elseif u.listing and u.listing.active and not byKey[key] and key ~= myKey then
             local isGroup = (u.listing.mode == "GROUP")
             if isGroup == (mode == "GROUP") then
                 local acts = u.listing.activityIDs or {}
-                local actID = acts[1] or 0
-                local distMeters, distStatus = SLFG.GetDistanceToActivities(u.pos, acts)
+                local matchedActs = acts
+                if wantedActsSet then
+                    matchedActs = {}
+                    for _, aID in ipairs(acts) do
+                        if wantedActsSet[aID] then matchedActs[#matchedActs + 1] = aID end
+                    end
+                end
+                local actID = matchedActs[1] or acts[1] or 0
+                local distMeters, distStatus = SLFG.GetDistanceToActivities(u.pos, matchedActs)
                 local e = {
                     leaderKey = key,
                     leaderName = u.name,
                     whisperTarget = u.whisperTarget,
-                    classFile = u.classFile or "WARRIOR",
-                    level = u.level or 60,
+                    classFile = u.classFile,
+                    level = u.level,
                     spec = u.spec or "",
                     numMembers = u.listing.numMembers or 1,
                     maxMembers = 5,
-                    activityIDs = acts,
+                    activityIDs = matchedActs,
                     generalPlaystyle = u.listing.generalPlaystyle,
                     categoryID = u.listing.categoryID or 2,
                     activityName = SLFG.GetActivityDisplayName(actID),
                     note = u.listing.note or "",
                     roles = u.listing.roles or { TANK = true, HEALER = true, DAMAGER = true },
+                    rolesKnown = true,
                     lang = u.lang,
                     languages = SLFG.ParseLanguageTags(tostring(u.lang or "") .. "," .. (u.extraLangs or "")),
                     langSource = u.lang and "Simple LFG Forever" or nil,
@@ -920,8 +982,8 @@ local function RebuildFilteredResultsNow(generation)
 
     -- 3. Filter & Sort
     local filtered = {}
-    for index, e in ipairs(merged) do
-        if index > 1 and index % 8 == 1 then coroutine.yield() end
+    for _, e in ipairs(merged) do
+        MaybeYield()
         if MatchesFilters(e, mode, filters) then
             filtered[#filtered + 1] = e
         end
@@ -951,8 +1013,10 @@ function SLFG.RebuildFilteredResults()
     local state = SLFG.searchState
     state.rebuildGeneration = (state.rebuildGeneration or 0) + 1
     local generation = state.rebuildGeneration
-    state.loading = true
-    SLFG:Fire("SEARCH_RESULTS_LOADING")
+    state.loading = state.searching == true
+    if state.loading then
+        SLFG:Fire("SEARCH_RESULTS_LOADING")
+    end
 
     local rebuild = coroutine.create(function()
         RebuildFilteredResultsNow(generation)
@@ -976,7 +1040,7 @@ function SLFG.RebuildFilteredResults()
         end
     end
 
-    C_Timer.After(0, ContinueRebuild)
+    ContinueRebuild()
 end
 
 -------------------------------------------------------------------------------
@@ -992,6 +1056,10 @@ SLFG:RegisterWoWEvent("LFG_LIST_SEARCH_FAILED", function()
     SLFG.searchState.searching = false
     if searchTimer then searchTimer:Cancel(); searchTimer = nil end
     SLFG.RebuildFilteredResults()
+end)
+
+SLFG:RegisterWoWEvent("LFG_LIST_SEARCH_RESULT_UPDATED", function()
+    ScheduleMeshRebuild(0.25)
 end)
 
 SLFG:RegisterWoWEvent("LFG_LIST_ACTIVE_ENTRY_UPDATE", function()

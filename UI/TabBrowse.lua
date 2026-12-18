@@ -217,7 +217,7 @@ function SLFG.BuildBrowseTab(parent, mode)
                         filters.activityIDs[#filters.activityIDs + 1] = id
                     end
                     UpdateActText()
-                    SLFG.RebuildFilteredResults()
+                    SLFG.ExecuteSearch(mode, filters)
                 end)
             else
                 root:CreateCheckbox(item.label, function()
@@ -226,7 +226,7 @@ function SLFG.BuildBrowseTab(parent, mode)
                     filters.allActivities = false
                     ToggleChoice(item)
                     UpdateActText()
-                    SLFG.RebuildFilteredResults()
+                    SLFG.ExecuteSearch(mode, filters)
                 end)
             end
         end
@@ -990,6 +990,7 @@ function SLFG.BuildBrowseTab(parent, mode)
         local bg = r:CreateTexture(nil, "BACKGROUND")
         bg:SetAllPoints()
         bg:SetColorTexture(1, 1, 1, (i % 2 == 0) and 0.04 or 0.02)
+        r._bg = bg
 
         local hl = r:CreateTexture(nil, "HIGHLIGHT")
         hl:SetAllPoints()
@@ -1207,6 +1208,218 @@ function SLFG.BuildBrowseTab(parent, mode)
         return r
     end
 
+    local POOL_SIZE = 18
+    local ROW_STEP = ROW_H + 2
+    local currentResults = {}
+
+    local function PopulateRow(r, e, idx)
+        r._entry = e
+        if r._bg then
+            r._bg:SetColorTexture(1, 1, 1, (idx % 2 == 0) and 0.04 or 0.02)
+        end
+
+        local atlas = UI.ClassAtlas(e.classFile)
+        if atlas then r.crest:SetAtlas(atlas, false) end
+        r.crown:SetShown(mode == "GROUP")
+        r.crest:SetShown(mode ~= "GROUP")
+        r.direct:SetShown(mode ~= "GROUP" and e.isAddonUser == true)
+
+        local hasBosses = (e.bossesDefeated and #e.bossesDefeated > 0)
+        r.skull:SetShown(hasBosses)
+        r.title:ClearAllPoints()
+        if hasBosses then
+            r.title:SetPoint("TOPLEFT", r.skull, "TOPRIGHT", 4, 0)
+        elseif mode == "GROUP" then
+            r.title:SetPoint("TOPLEFT", r, "TOPLEFT", 24, -6)
+        else
+            r.title:SetPoint("TOPLEFT", r.crest, "TOPRIGHT", 10, -6)
+        end
+        r.title:SetPoint("RIGHT", r, "RIGHT", -MEMBER_TEXT_RIGHT_OFFSET, 0)
+
+        local cr, cg, cb = SLFG.ClassColor(e.classFile)
+        local hex = string.format("%02x%02x%02x", cr * 255, cg * 255, cb * 255)
+        local specStr = (e.spec and e.spec ~= "") and (" - " .. e.spec) or ""
+        local activityID = e.activityIDs and e.activityIDs[1]
+        local lvlStr = e.level and tostring(e.level) or "?"
+        r.title:SetText(SLFG.GetActivityIconMarkup(activityID)
+            .. string.format("|cffffd100%s|r  |cff%s%s|r |cffaaaaaa(%s%s)|r",
+                e.activityName or "", hex, e.leaderName or "?", lvlStr, specStr))
+
+        local subText = (e.note and e.note ~= "") and e.note or (e.areaName or "")
+        r.noteIcon:SetShown(subText ~= "")
+        if mode == "GROUP" then
+            r.noteIcon:SetPoint("TOPLEFT", r, "TOPLEFT", 8, -25)
+        else
+            r.noteIcon:SetPoint("TOPLEFT", r.crest, "TOPRIGHT", 10, -24)
+        end
+        r.note:SetText(subText)
+
+        if e.lang then
+            r.flag:SetTexture(UI.FlagTexture(e.lang))
+            r.flag:Show()
+        else
+            r.flag:Hide()
+        end
+
+        if not e.lang or e.langUncertain then
+            r.langUnknown:Show()
+            r.langTooltipSource = e.langSource
+                and string.format(L.LANG_UNCERTAIN_EXTERNAL, e.langSource)
+                or L.LANG_UNCERTAIN_UNKNOWN
+        else
+            r.langUnknown:Hide()
+        end
+
+        local dr, dg, db = SLFG.DistanceColor(e.distMeters, e.distStatus)
+        r.dist:SetTextColor(dr, dg, db)
+        r.dist:SetText(SLFG.FormatDistance(e.distMeters, e.distStatus))
+        r.pin:SetShown(mode ~= "GROUP")
+        r.dist:SetShown(mode ~= "GROUP")
+
+        -- Visual Composition Slots
+        for k = 1, 5 do
+            r.slots[k].icon:Hide()
+            r.slots[k].role:Hide()
+            r.slots[k].distance:Hide()
+        end
+        r.memberDistanceLabel:Hide()
+        r.raidCounts:Hide()
+        for _, slot in pairs(r.raidRoleCounts) do slot:Hide() end
+
+        if mode == "GROUP" then
+            if not IsLargeGroup(e) then
+                local mems = e.members or {}
+                local hasMemberDistance = false
+                for k = 1, 5 do
+                    local sl = r.slots[k]
+                    local m = mems[k]
+                    if m then
+                        local ca = UI.ClassAtlas(m.classFile)
+                        if ca then sl.icon:SetAtlas(ca, false) end
+                        sl.icon:Show()
+                        local ra = UI.ROLE_MICRO_ATLAS[m.role]
+                        if ra then
+                            sl.role:SetAtlas(ra, false)
+                            sl.role:Show()
+                        end
+                        local mdr, mdg, mdb = SLFG.DistanceColor(m.distMeters, m.distStatus)
+                        sl.distance:SetTextColor(mdr, mdg, mdb)
+                        local memberDistance = FormatMemberDistance(m.distMeters, m.distStatus)
+                        sl.distance:SetText(memberDistance)
+                        sl.distance:SetShown(memberDistance ~= "")
+                        if memberDistance ~= "" then hasMemberDistance = true end
+                    else
+                        sl.icon:SetAtlas(UI.ATLAS.EMPTY_SLOT, false)
+                        sl.icon:Show()
+                    end
+                end
+                r.memberDistanceLabel:SetShown(hasMemberDistance)
+            else
+                local mc = e.memberCounts or {}
+                r.raidCounts:SetText(string.format("%d/%d", e.numMembers or 1, math.max(e.maxMembers or 10, e.numMembers or 1)))
+                r.raidCounts:Show()
+                for role, slot in pairs(r.raidRoleCounts) do
+                    slot.count:SetText(tostring(tonumber(mc[role]) or 0))
+                    slot:Show()
+                end
+            end
+
+            local myApp = SLFG.myApplications[e.leaderKey]
+            if e.isAddonUser then
+                r.btnMain:SetText(myApp and L.BTN_APPLIED or L.BTN_APPLY)
+                r.btnMain:ClearAllPoints()
+                r.btnMain:SetPoint("RIGHT", -34, 0)
+                r.btnMain:SetScript("OnClick", function()
+                    if myApp then
+                        SLFG.WithdrawApplication(e.leaderKey)
+                    else
+                        local note = applyNoteBox and applyNoteBox:GetText() or ""
+                        SLFG.ApplyToGroup(e, cdb.myRoles, e.activityIDs and e.activityIDs[1], note)
+                    end
+                end)
+                r.btnMain:Show()
+                r.btnSub:Show()
+                r.btnSub.Icon:SetAtlas(UI.ATLAS.CHAT, false)
+                r.btnSub.Check:SetShown(SLFG.whisperedLeaders[e.leaderKey] == true)
+                r.btnSub:SetScript("OnClick", function()
+                    SLFG.WhisperLeader(e, cdb.myRoles, e.activityIDs and e.activityIDs[1])
+                end)
+            else
+                r.btnMain:SetText(L.BTN_WHISPER)
+                r.btnMain:ClearAllPoints()
+                r.btnMain:SetPoint("RIGHT", -10, 0)
+                r.btnMain:SetScript("OnClick", function()
+                    SLFG.WhisperLeader(e, cdb.myRoles, e.activityIDs and e.activityIDs[1])
+                end)
+                r.btnMain:Show()
+                r.btnSub:Hide()
+            end
+        else
+            local roleList = {}
+            if e.roles and e.roles.TANK then roleList[#roleList + 1] = "TANK" end
+            if e.roles and e.roles.HEALER then roleList[#roleList + 1] = "HEALER" end
+            if e.roles and e.roles.DAMAGER then roleList[#roleList + 1] = "DAMAGER" end
+            for idxR, rName in ipairs(roleList) do
+                if r.slots[idxR] then
+                    r.slots[idxR].icon:SetAtlas(UI.ROLE_LARGE_ATLAS[rName], false)
+                    r.slots[idxR].icon:Show()
+                end
+            end
+
+            r.btnMain:SetText(L.BTN_INVITE)
+            r.btnMain:SetScript("OnClick", function()
+                SLFG.InvitePlayer(e.whisperTarget or e.leaderName, e.leaderKey)
+            end)
+            r.btnMain:Show()
+            r.btnSub:Show()
+            if e.isAddonUser then
+                r.btnSub.Icon:SetTexture(UI.TEX.DIRECT)
+            else
+                r.btnSub.Icon:SetAtlas(UI.ATLAS.CHAT, false)
+            end
+            r.btnSub.Check:SetShown(e.offered == true)
+            r.btnSub:SetScript("OnClick", function()
+                if e.isAddonUser then
+                    SLFG.PingSoloPlayer(e, e.activityIDs and e.activityIDs[1], "")
+                else
+                    SLFG.WhisperLeader(e, cdb.myRoles, e.activityIDs and e.activityIDs[1])
+                end
+            end)
+        end
+    end
+
+    local function RenderVisibleRows()
+        if not panel:IsVisible() or #currentResults == 0 then
+            for _, row in ipairs(rowPool) do row:Hide() end
+            return
+        end
+        local scroll = sf:GetVerticalScroll() or 0
+        local viewH = sf:GetHeight() or 400
+        local firstIdx = math.max(1, math.floor(scroll / ROW_STEP) + 1)
+        local lastIdx = math.min(#currentResults, math.ceil((scroll + viewH) / ROW_STEP) + 1)
+        if (lastIdx - firstIdx + 1) > POOL_SIZE then
+            lastIdx = firstIdx + POOL_SIZE - 1
+        end
+
+        local used = {}
+        for idx = firstIdx, lastIdx do
+            local slot = ((idx - 1) % POOL_SIZE) + 1
+            used[slot] = true
+            local r = GetRow(slot)
+            r:ClearAllPoints()
+            r:SetPoint("TOPLEFT", 0, -(idx - 1) * ROW_STEP)
+            r:SetPoint("TOPRIGHT", 0, -(idx - 1) * ROW_STEP)
+            PopulateRow(r, currentResults[idx], idx)
+            r:Show()
+        end
+        for slot = 1, #rowPool do
+            if not used[slot] then rowPool[slot]:Hide() end
+        end
+    end
+
+    sf:HookScript("OnVerticalScroll", RenderVisibleRows)
+    sf:HookScript("OnSizeChanged", RenderVisibleRows)
+
     local function RefreshRows()
         if not panel:IsVisible() then return end
         if SLFG.searchState.lastSearchMode ~= mode then
@@ -1215,13 +1428,12 @@ function SLFG.BuildBrowseTab(parent, mode)
             return
         end
 
-        renderGeneration = renderGeneration + 1
-        local currentRenderGeneration = renderGeneration
         local function HideRows()
+            currentResults = {}
             for _, row in ipairs(rowPool) do row:Hide() end
         end
 
-        if SLFG.searchState.loading then
+        if SLFG.searchState.searching then
             countText:SetText(string.format(L.RESULTS_COUNT, 0))
             emptyText:Hide()
             HideRows()
@@ -1230,7 +1442,7 @@ function SLFG.BuildBrowseTab(parent, mode)
         end
 
         StopLoadingAnimation()
-        if not HasActivitySelection() and not SLFG.searchState.searching then
+        if not HasActivitySelection() then
             countText:SetText(string.format(L.RESULTS_COUNT, 0))
             HideRows()
             emptyText:SetText(L.SELECT_ACTIVITY_HINT)
@@ -1241,231 +1453,21 @@ function SLFG.BuildBrowseTab(parent, mode)
         local results = SLFG.searchState.results or {}
         countText:SetText(string.format(L.RESULTS_COUNT, #results))
         if #results == 0 then
-            if SLFG.searchState.searching then
-                emptyText:Hide()
-                HideRows()
-                StartLoadingAnimation()
-                return
-            elseif SLFG.searchState.lockdown then
+            HideRows()
+            if SLFG.searchState.lockdown then
                 emptyText:SetText(L.LOCKDOWN_NOTICE)
             else
                 emptyText:SetText(L.NO_RESULTS)
             end
             emptyText:Show()
-        else
-            emptyText:Hide()
+            return
         end
 
-        HideRows()
-        if #results == 0 then return end
-
-        StartLoadingAnimation()
-        scrollChild:SetHeight(math.max(1, #results * (ROW_H + 2)))
+        emptyText:Hide()
+        currentResults = results
+        scrollChild:SetHeight(math.max(1, #results * ROW_STEP))
         scrollChild:SetWidth(math.max(450, well:GetWidth() - 34))
-
-        local render = coroutine.create(function()
-        for i, e in ipairs(results) do
-            if currentRenderGeneration ~= renderGeneration then return end
-            local r = GetRow(i)
-            r._entry = e
-
-            local atlas = UI.ClassAtlas(e.classFile)
-            if atlas then r.crest:SetAtlas(atlas, false) end
-            r.crown:SetShown(mode == "GROUP")
-            r.crest:SetShown(mode ~= "GROUP")
-            r.direct:SetShown(mode ~= "GROUP" and e.isAddonUser == true)
-
-            local hasBosses = (e.bossesDefeated and #e.bossesDefeated > 0)
-            r.skull:SetShown(hasBosses)
-            r.title:ClearAllPoints()
-            if hasBosses then
-                r.title:SetPoint("TOPLEFT", r.skull, "TOPRIGHT", 4, 0)
-            elseif mode == "GROUP" then
-                r.title:SetPoint("TOPLEFT", r, "TOPLEFT", 24, -6)
-            else
-                r.title:SetPoint("TOPLEFT", r.crest, "TOPRIGHT", 10, -6)
-            end
-            r.title:SetPoint("RIGHT", r, "RIGHT", -MEMBER_TEXT_RIGHT_OFFSET, 0)
-
-            local cr, cg, cb = SLFG.ClassColor(e.classFile)
-            local hex = string.format("%02x%02x%02x", cr * 255, cg * 255, cb * 255)
-            local specStr = (e.spec and e.spec ~= "") and (" - " .. e.spec) or ""
-            local activityID = e.activityIDs and e.activityIDs[1]
-            r.title:SetText(SLFG.GetActivityIconMarkup(activityID)
-                .. string.format("|cffffd100%s|r  |cff%s%s|r |cffaaaaaa(%d%s)|r",
-                    e.activityName or "", hex, e.leaderName or "?", e.level or 60, specStr))
-
-            local subText = (e.note and e.note ~= "") and e.note or (e.areaName or "")
-            r.noteIcon:SetShown(subText ~= "")
-            if mode == "GROUP" then
-                r.noteIcon:SetPoint("TOPLEFT", r, "TOPLEFT", 8, -25)
-            else
-                r.noteIcon:SetPoint("TOPLEFT", r.crest, "TOPRIGHT", 10, -24)
-            end
-            r.note:SetText(subText)
-
-            if e.lang then
-                r.flag:SetTexture(UI.FlagTexture(e.lang))
-                r.flag:Show()
-            else
-                r.flag:Hide()
-            end
-
-            if not e.lang or e.langUncertain then
-                r.langUnknown:Show()
-                r.langTooltipSource = e.langSource
-                    and string.format(L.LANG_UNCERTAIN_EXTERNAL, e.langSource)
-                    or L.LANG_UNCERTAIN_UNKNOWN
-            else
-                r.langUnknown:Hide()
-            end
-
-            local dr, dg, db = SLFG.DistanceColor(e.distMeters, e.distStatus)
-            r.dist:SetTextColor(dr, dg, db)
-            r.dist:SetText(SLFG.FormatDistance(e.distMeters, e.distStatus))
-            r.pin:SetShown(mode ~= "GROUP")
-            r.dist:SetShown(mode ~= "GROUP")
-
-            -- Visual Composition Slots
-            for k = 1, 5 do
-                r.slots[k].icon:Hide()
-                r.slots[k].role:Hide()
-                r.slots[k].distance:Hide()
-            end
-            r.memberDistanceLabel:Hide()
-            r.raidCounts:Hide()
-            for _, slot in pairs(r.raidRoleCounts) do slot:Hide() end
-
-            if mode == "GROUP" then
-                if not IsLargeGroup(e) then
-                    local mems = e.members or {}
-                    local hasMemberDistance = false
-                    for k = 1, 5 do
-                        local sl = r.slots[k]
-                        local m = mems[k]
-                        if m then
-                            local ca = UI.ClassAtlas(m.classFile)
-                            if ca then sl.icon:SetAtlas(ca, false) end
-                            sl.icon:Show()
-                            local ra = UI.ROLE_MICRO_ATLAS[m.role]
-                            if ra then
-                                sl.role:SetAtlas(ra, false)
-                                sl.role:Show()
-                            end
-                            local dr, dg, db = SLFG.DistanceColor(m.distMeters, m.distStatus)
-                            sl.distance:SetTextColor(dr, dg, db)
-                            local memberDistance = FormatMemberDistance(m.distMeters, m.distStatus)
-                            sl.distance:SetText(memberDistance)
-                            sl.distance:SetShown(memberDistance ~= "")
-                            if memberDistance ~= "" then hasMemberDistance = true end
-                        elseif k <= (e.numMembers or 1) then
-                            sl.icon:SetAtlas(UI.ATLAS.EMPTY_SLOT, false)
-                            sl.icon:Show()
-                        else
-                            sl.icon:SetAtlas(UI.ATLAS.EMPTY_SLOT, false)
-                            sl.icon:Show()
-                        end
-                    end
-                    r.memberDistanceLabel:SetShown(hasMemberDistance)
-                else
-                    local mc = e.memberCounts or {}
-                    r.raidCounts:SetText(string.format("%d/%d", e.numMembers or 1, math.max(e.maxMembers or 10, e.numMembers or 1)))
-                    r.raidCounts:Show()
-                    for role, slot in pairs(r.raidRoleCounts) do
-                        slot.count:SetText(tostring(tonumber(mc[role]) or 0))
-                        slot:Show()
-                    end
-                end
-
-                local myApp = SLFG.myApplications[e.leaderKey]
-                if e.isAddonUser then
-                    r.btnMain:SetText(myApp and L.BTN_APPLIED or L.BTN_APPLY)
-                    r.btnMain:ClearAllPoints()
-                    r.btnMain:SetPoint("RIGHT", -34, 0)
-                    r.btnMain:SetScript("OnClick", function()
-                        if myApp then
-                            SLFG.WithdrawApplication(e.leaderKey)
-                        else
-                            local note = applyNoteBox and applyNoteBox:GetText() or ""
-                            SLFG.ApplyToGroup(e, cdb.myRoles, e.activityIDs and e.activityIDs[1], note)
-                        end
-                    end)
-                    r.btnMain:Show()
-                    r.btnSub:Show()
-                    r.btnSub.Icon:SetAtlas(UI.ATLAS.CHAT, false)
-                    r.btnSub.Check:SetShown(SLFG.whisperedLeaders[e.leaderKey] == true)
-                    r.btnSub:SetScript("OnClick", function()
-                        SLFG.WhisperLeader(e, cdb.myRoles, e.activityIDs and e.activityIDs[1])
-                    end)
-                else
-                    r.btnMain:SetText(L.BTN_WHISPER)
-                    r.btnMain:ClearAllPoints()
-                    r.btnMain:SetPoint("RIGHT", -10, 0)
-                    r.btnMain:SetScript("OnClick", function()
-                        SLFG.WhisperLeader(e, cdb.myRoles, e.activityIDs and e.activityIDs[1])
-                    end)
-                    r.btnMain:Show()
-                    r.btnSub:Hide()
-                end
-            else
-                local roleList = {}
-                if e.roles and e.roles.TANK then roleList[#roleList + 1] = "TANK" end
-                if e.roles and e.roles.HEALER then roleList[#roleList + 1] = "HEALER" end
-                if e.roles and e.roles.DAMAGER then roleList[#roleList + 1] = "DAMAGER" end
-                for idx, rName in ipairs(roleList) do
-                    if r.slots[idx] then
-                        r.slots[idx].icon:SetAtlas(UI.ROLE_LARGE_ATLAS[rName], false)
-                        r.slots[idx].icon:Show()
-                    end
-                end
-
-                r.btnMain:SetText(L.BTN_INVITE)
-                r.btnMain:SetScript("OnClick", function()
-                    SLFG.InvitePlayer(e.whisperTarget or e.leaderName, e.leaderKey)
-                end)
-                r.btnMain:Show()
-                r.btnSub:Show()
-                if e.isAddonUser then
-                    r.btnSub.Icon:SetTexture(UI.TEX.DIRECT)
-                else
-                    r.btnSub.Icon:SetAtlas(UI.ATLAS.CHAT, false)
-                end
-                r.btnSub.Check:SetShown(e.offered == true)
-                r.btnSub:SetScript("OnClick", function()
-                    if e.isAddonUser then
-                        SLFG.PingSoloPlayer(e, e.activityIDs and e.activityIDs[1], "")
-                    else
-                        SLFG.WhisperLeader(e, cdb.myRoles, e.activityIDs and e.activityIDs[1])
-                    end
-                end)
-            end
-            if i % 4 == 0 then coroutine.yield() end
-        end
-
-        if currentRenderGeneration ~= renderGeneration then return end
-        for i = 1, #results do
-            rowPool[i]:Show()
-        end
-        StopLoadingAnimation()
-        end)
-
-        local function ContinueRender()
-            if currentRenderGeneration ~= renderGeneration then return end
-            local ok, err = coroutine.resume(render)
-            if not ok then
-                StopLoadingAnimation()
-                if type(geterrorhandler) == "function" then
-                    geterrorhandler()(err)
-                else
-                    error(err)
-                end
-                return
-            end
-            if coroutine.status(render) ~= "dead" then
-                C_Timer.After(0, ContinueRender)
-            end
-        end
-        C_Timer.After(0, ContinueRender)
+        RenderVisibleRows()
     end
 
     function panel:OnResize()

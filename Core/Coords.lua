@@ -200,6 +200,8 @@ local function GetZoneByNameMap()
     return zoneByNameCache
 end
 
+local instanceNameCache = {}
+
 function SLFG.EstimateZoneDistanceToActivities(areaName, activityIDs)
     areaName = SLFG.ReadableStr(areaName)
     if not areaName or type(activityIDs) ~= "table" or #activityIDs == 0 then
@@ -209,8 +211,13 @@ function SLFG.EstimateZoneDistanceToActivities(areaName, activityIDs)
     for _, actID in ipairs(activityIDs) do
         local act = SLFG.ACTIVITIES[actID]
         if act and act.inst and act.inst > 0 and type(GetRealZoneText) == "function" then
-            local ok, instName = pcall(GetRealZoneText, act.inst)
-            if ok and SLFG.ReadableStr(instName) == areaName then
+            local instName = instanceNameCache[act.inst]
+            if instName == nil then
+                local ok, txt = pcall(GetRealZoneText, act.inst)
+                instName = (ok and SLFG.ReadableStr(txt)) or false
+                instanceNameCache[act.inst] = instName
+            end
+            if instName and instName == areaName then
                 return 0, "inside", actID
             end
         end

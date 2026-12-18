@@ -82,6 +82,7 @@ stds.wow_forever = {
         "LFGUtil_GetActivityInfoName",
         "GetLFGDungeonInfo",
         "GetTime",
+        "debugprofilestop",
         "time",
         "wipe",
         "tinsert",
