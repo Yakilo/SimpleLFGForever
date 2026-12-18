@@ -78,6 +78,14 @@ local function check(locale)
     if type(SLFG.FormatDistance(850, "exact")) ~= "string" then
         fail(locale, "FormatDistance failed")
     end
+    _G.C_LFGList = {
+        GetAvailableLanguageSearchFilter = function() return { "deDE", "enUS", "frFR" } end,
+        GetDefaultLanguageSearchFilter = function() return { deDE = true } end,
+    }
+    local lf, srvTags, singleTag = SLFG.BuildLFGListLanguageFilter({ sameLanguageOnly = true, languages = {} })
+    if lf ~= nil or not srvTags or not srvTags.DE or singleTag ~= "DE" then
+        fail(locale, "BuildLFGListLanguageFilter sameLanguageOnly check failed")
+    end
 end
 
 for _, loc in ipairs(ALL_LOCALES) do

@@ -212,53 +212,83 @@ local TAG_TO_LOCALES = {
     RU = { "ruRU" },
 }
 
--- Builds the server-side language filter table for C_LFGList.Search
+-- Builds the server-side language filter table for C_LFGList.Search.
+-- Returns: (langFilterOrNil, serverGuaranteedTagsOrNil, singleServerTagOrNil)
 function SLFG.BuildLFGListLanguageFilter(filterState)
     if type(C_LFGList) ~= "table" then
-        return nil
+        return nil, nil, nil
     end
-    local out = {}
-    local function addAll(t)
-        if type(t) ~= "table" then return end
-        for k, v in pairs(t) do
-            if type(k) == "string" and v then out[k] = true end      -- { deDE = true }
-            if type(v) == "string" then out[v] = true end           -- { "deDE", ... }
+
+    local offered = {}
+    if type(C_LFGList.GetAvailableLanguageSearchFilter) == "function" then
+        local ok, avail = pcall(C_LFGList.GetAvailableLanguageSearchFilter)
+        if ok and type(avail) == "table" then
+            for _, code in ipairs(avail) do
+                if type(code) == "string" then offered[#offered + 1] = code end
+            end
         end
     end
 
-    -- "Only my language": my own locale(s) + extra languages from settings
+    local defaults = {}
+    if type(C_LFGList.GetDefaultLanguageSearchFilter) == "function" then
+        local ok, def = pcall(C_LFGList.GetDefaultLanguageSearchFilter)
+        if ok and type(def) == "table" then
+            for k, v in pairs(def) do
+                if type(k) == "string" and v then defaults[k] = true end
+            end
+        end
+    end
+
+    local wantedTags = nil
     if not filterState or filterState.sameLanguageOnly then
         local _, mine = SLFG.GetMyLanguages()
-        for tag in pairs(mine or {}) do
-            for _, loc in ipairs(TAG_TO_LOCALES[tag] or {}) do out[loc] = true end
+        wantedTags = mine
+    elseif type(filterState.languages) == "table" then
+        for tag, enabled in pairs(filterState.languages) do
+            if enabled then
+                wantedTags = wantedTags or {}
+                wantedTags[tag] = true
+            end
         end
-        return out
     end
 
-    do
-        local anySelected = false
-        if type(filterState.languages) == "table" then
-            for tag, enabled in pairs(filterState.languages) do
-                if enabled then
-                    anySelected = true
-                    local locs = TAG_TO_LOCALES[tag]
-                    if locs then
-                        for _, loc in ipairs(locs) do out[loc] = true end
-                    end
-                end
-            end
-        end
-        if not anySelected then
-            -- ALL languages: every locale the client offers + every known locale
-            if type(C_LFGList.GetAvailableLanguageSearchFilter) == "function" then
-                local ok2, avail = pcall(C_LFGList.GetAvailableLanguageSearchFilter)
-                if ok2 then addAll(avail) end
-            end
-            for _, locs in pairs(TAG_TO_LOCALES) do
-                for _, loc in ipairs(locs) do out[loc] = true end
-            end
-            for _, loc in ipairs({ "koKR", "zhCN", "zhTW" }) do out[loc] = true end
+    -- "All languages": send every offered locale (or nil if none offered)
+    if not wantedTags then
+        if #offered == 0 then return nil, nil, nil end
+        local allOut = {}
+        for _, code in ipairs(offered) do allOut[code] = true end
+        for code in pairs(defaults) do allOut[code] = true end
+        return allOut, nil, nil
+    end
+
+    local out = {}
+    local serverTags = {}
+    local beyondLocked = false
+
+    local candidates = offered
+    if #candidates == 0 then
+        candidates = {}
+        for code in pairs(defaults) do candidates[#candidates + 1] = code end
+    end
+
+    for _, code in ipairs(candidates) do
+        local tag = SLFG.LocaleToTag(code)
+        if defaults[code] then
+            out[code] = true
+            serverTags[tag] = true
+        elseif wantedTags[tag] then
+            out[code] = true
+            serverTags[tag] = true
+            beyondLocked = true
         end
     end
-    return out
+
+    local singleTag, tagCount = nil, 0
+    for tag in pairs(serverTags) do
+        tagCount = tagCount + 1
+        singleTag = tag
+    end
+    if tagCount ~= 1 then singleTag = nil end
+
+    return (beyondLocked and out or nil), (tagCount > 0 and serverTags or nil), singleTag
 end

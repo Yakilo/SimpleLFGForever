@@ -548,7 +548,9 @@ function SLFG.ExecuteSearch(mode, filters)
             local ok, avail = pcall(C_LFGList.GetAvailableActivities, catID)
             if ok and type(avail) == "table" then actIDs = avail end
         end
-        local langFilter = SLFG.BuildLFGListLanguageFilter(filters)
+        local langFilter, serverTags, singleServerTag = SLFG.BuildLFGListLanguageFilter(filters)
+        SLFG.searchState.serverLangTags = serverTags
+        SLFG.searchState.singleServerLang = singleServerTag
         pcall(C_LFGList.Search, catID, 0, 0, langFilter, false, nil, actIDs)
     end
 
@@ -565,13 +567,34 @@ end
 local function MatchesFilters(entry, mode, f)
     if not f then return true end
 
-    local function MatchesLanguageSet(wanted)
-        if entry.langUncertain then return false end
-        if entry.lang and wanted[entry.lang] then return true end
-        for _, tag in ipairs(entry.languages or {}) do
-            if wanted[tag] then return true end
+    local function ServerGuaranteesWanted(wanted)
+        local srv = SLFG.searchState.serverLangTags
+        if not entry.resultID or type(srv) ~= "table" or not next(srv) then return false end
+        for tag in pairs(srv) do
+            if not wanted[tag] then return false end
         end
-        return false
+        return true
+    end
+
+    local function MatchesLanguageSet(wanted)
+        if entry.isAddonUser or (entry.lang and not entry.langUncertain) then
+            if entry.lang and wanted[entry.lang] then return true end
+            for _, tag in ipairs(entry.languages or {}) do
+                if wanted[tag] then return true end
+            end
+            return false
+        end
+        if ServerGuaranteesWanted(wanted) then
+            return true
+        end
+        if entry.lang then
+            if wanted[entry.lang] then return true end
+            for _, tag in ipairs(entry.languages or {}) do
+                if wanted[tag] then return true end
+            end
+            return false
+        end
+        return true
     end
 
     -- Keep group and solo listings in their respective search tabs.
@@ -884,6 +907,12 @@ local function RebuildFilteredResultsNow(generation)
                                     if not lang then
                                         lang, langSource, languages, langUncertain =
                                             SLFG.DetectExternalLanguageWithSource(leaderName, key)
+                                    end
+                                    if not lang and SLFG.searchState.singleServerLang then
+                                        lang = SLFG.searchState.singleServerLang
+                                        languages = { lang }
+                                        langSource = "Blizzard LFG"
+                                        langUncertain = false
                                     end
                                     local e = {
                                         resultID = id,
