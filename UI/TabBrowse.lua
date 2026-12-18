@@ -832,80 +832,66 @@ function SLFG.BuildBrowseTab(parent, mode)
         end
         if not next(membersByName) then return end
 
+        local rowsToDecorate = {}
+
         local function Visit(frame, depth)
             if not frame or depth > 5 or not frame.GetRegions then return end
             local regions = { frame:GetRegions() }
             for _, region in ipairs(regions) do
                 if region.GetObjectType and region:GetObjectType() == "FontString" then
                     local text = region:GetText()
-                    if type(text) == "string" then
+                    if type(text) == "string" and SLFG.IsAccessible(text) then
                         text = text:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", "")
                         local member = membersByName[SLFG.CanonicalKey(text)]
                         local distanceText = member and FormatMemberDistance(member.distMeters, member.distStatus)
                         if distanceText and distanceText ~= "" then
                             local nameLeft = region:GetLeft()
                             local icon, iconLeft
-                            local function CheckIcon(candidate)
-                                if candidate.GetObjectType and candidate:GetObjectType() == "Texture"
-                                    and candidate.IsShown and candidate:IsShown() then
-                                    local left = candidate:GetLeft()
+                            local rightAnchor, rightAnchorLeft
+
+                            local function CheckRegion(candidate)
+                                if not candidate.GetObjectType or not candidate.IsShown or not candidate:IsShown() then
+                                    return
+                                end
+                                local objType = candidate:GetObjectType()
+                                local left = candidate:GetLeft()
+                                if type(left) ~= "number" or not SLFG.IsAccessible(left)
+                                    or type(nameLeft) ~= "number" or not SLFG.IsAccessible(nameLeft)
+                                    or left <= nameLeft then
+                                    return
+                                end
+                                if objType == "Texture" then
                                     local width = candidate:GetWidth()
-                                    if type(left) == "number" and type(nameLeft) == "number"
-                                        and left > nameLeft and type(width) == "number"
+                                    if type(width) == "number" and SLFG.IsAccessible(width)
                                         and width >= 8 and width <= 32 and (not iconLeft or left > iconLeft) then
                                         icon, iconLeft = candidate, left
+                                    end
+                                elseif objType == "FontString" and candidate ~= region
+                                    and candidate ~= memberDistanceLabels[frame] then
+                                    if not rightAnchorLeft or left < rightAnchorLeft then
+                                        rightAnchor, rightAnchorLeft = candidate, left
                                     end
                                 end
                             end
 
-                            for _, candidate in ipairs(regions) do CheckIcon(candidate) end
+                            for _, candidate in ipairs(regions) do CheckRegion(candidate) end
                             if frame.GetChildren then
                                 for _, child in ipairs({ frame:GetChildren() }) do
                                     if child.GetRegions then
-                                        for _, candidate in ipairs({ child:GetRegions() }) do CheckIcon(candidate) end
+                                        for _, candidate in ipairs({ child:GetRegions() }) do CheckRegion(candidate) end
                                     end
                                 end
                             end
 
                             if icon then
-                                local label = memberDistanceLabels[frame]
-                                if not label then
-                                    label = frame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-                                    memberDistanceLabels[frame] = label
-                                end
-                                local red, green, blue = SLFG.DistanceColor(member.distMeters, member.distStatus)
-                                label:SetTextColor(red, green, blue)
-                                label:SetText(distanceText)
-                                label:ClearAllPoints()
-                                label:SetWordWrap(false)
-                                local textWidth = label:GetStringWidth() + 2
-                                local tooltipRight = tooltip:GetRight()
-                                local iconRight = icon:GetRight()
-                                local iconLeft = icon:GetLeft()
-                                local nameLeft = region:GetLeft()
-                                local nameRight = type(nameLeft) == "number"
-                                    and nameLeft + region:GetStringWidth() or nil
-                                local rightSpace = type(tooltipRight) == "number"
-                                    and type(iconRight) == "number"
-                                    and tooltipRight - iconRight - 8 or 0
-                                if rightSpace >= textWidth then
-                                    label:SetPoint("LEFT", icon, "RIGHT", 3, 0)
-                                    label:SetWidth(textWidth)
-                                    label:SetJustifyH("LEFT")
-                                    label:Show()
-                                else
-                                    local leftSpace = type(iconLeft) == "number"
-                                        and type(nameRight) == "number"
-                                        and iconLeft - nameRight - 6 or 0
-                                    if leftSpace >= textWidth then
-                                        label:SetPoint("RIGHT", icon, "LEFT", -3, 0)
-                                        label:SetWidth(textWidth)
-                                        label:SetJustifyH("RIGHT")
-                                        label:Show()
-                                    else
-                                        label:Hide()
-                                    end
-                                end
+                                rowsToDecorate[#rowsToDecorate + 1] = {
+                                    frame = frame,
+                                    nameRegion = region,
+                                    icon = icon,
+                                    rightAnchor = rightAnchor or icon,
+                                    distanceText = distanceText,
+                                    member = member,
+                                }
                             end
                         end
                     end
@@ -918,6 +904,80 @@ function SLFG.BuildBrowseTab(parent, mode)
         end
 
         Visit(tooltip, 0)
+        if #rowsToDecorate == 0 then return end
+
+        local maxDistWidth = 0
+        for _, item in ipairs(rowsToDecorate) do
+            local label = memberDistanceLabels[item.frame]
+            if not label then
+                label = item.frame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+                memberDistanceLabels[item.frame] = label
+            end
+            local red, green, blue = SLFG.DistanceColor(item.member.distMeters, item.member.distStatus)
+            label:SetTextColor(red, green, blue)
+            label:SetText(item.distanceText)
+            label:SetWordWrap(false)
+            local w = label:GetStringWidth() + 4
+            if w > maxDistWidth then maxDistWidth = w end
+            item.label = label
+            item.textWidth = w
+        end
+
+        local tooltipRight = tooltip:GetRight()
+        local hasRightRoom = false
+        if type(tooltipRight) == "number" and SLFG.IsAccessible(tooltipRight) then
+            local sampleIconRight = rowsToDecorate[1].icon:GetRight()
+            if type(sampleIconRight) == "number" and SLFG.IsAccessible(sampleIconRight)
+                and (tooltipRight - sampleIconRight - 8) >= maxDistWidth then
+                hasRightRoom = true
+            end
+        end
+
+        if not hasRightRoom then
+            local minGap = 9999
+            for _, item in ipairs(rowsToDecorate) do
+                local nLeft = item.nameRegion:GetLeft()
+                local aLeft = item.rightAnchor:GetLeft()
+                if type(nLeft) == "number" and SLFG.IsAccessible(nLeft)
+                    and type(aLeft) == "number" and SLFG.IsAccessible(aLeft) then
+                    local gap = aLeft - (nLeft + item.nameRegion:GetStringWidth()) - 10
+                    if gap < minGap then minGap = gap end
+                end
+            end
+            local tipW = tooltip:GetWidth()
+            if minGap < maxDistWidth and type(tipW) == "number" and SLFG.IsAccessible(tipW) then
+                tooltip:SetWidth(tipW + (maxDistWidth - minGap + 10))
+            end
+        end
+
+        tooltipRight = tooltip:GetRight()
+        for _, item in ipairs(rowsToDecorate) do
+            local label = item.label
+            label:ClearAllPoints()
+            local iconRight = item.icon:GetRight()
+            local anchorLeft = item.rightAnchor:GetLeft()
+            local nLeft = item.nameRegion:GetLeft()
+            local nameRight = (type(nLeft) == "number" and SLFG.IsAccessible(nLeft))
+                and (nLeft + item.nameRegion:GetStringWidth()) or nil
+
+            if type(tooltipRight) == "number" and SLFG.IsAccessible(tooltipRight)
+                and type(iconRight) == "number" and SLFG.IsAccessible(iconRight)
+                and (tooltipRight - iconRight - 8) >= item.textWidth then
+                label:SetPoint("LEFT", item.icon, "RIGHT", 6, 0)
+                label:SetWidth(item.textWidth)
+                label:SetJustifyH("LEFT")
+                label:Show()
+            elseif type(anchorLeft) == "number" and SLFG.IsAccessible(anchorLeft)
+                and type(nameRight) == "number"
+                and (anchorLeft - nameRight - 8) >= item.textWidth then
+                label:SetPoint("RIGHT", item.rightAnchor, "LEFT", -6, 0)
+                label:SetWidth(item.textWidth)
+                label:SetJustifyH("RIGHT")
+                label:Show()
+            else
+                label:Hide()
+            end
+        end
     end
 
     local function GetRow(i)
