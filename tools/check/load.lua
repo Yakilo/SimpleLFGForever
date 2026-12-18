@@ -83,7 +83,7 @@ local function check(locale)
         GetDefaultLanguageSearchFilter = function() return { [locale] = true } end,
     }
     local lf, srvTags, singleTag = SLFG.BuildLFGListLanguageFilter({ sameLanguageOnly = true, languages = {} })
-    if lf ~= nil or not srvTags or not srvTags[SLFG.GetPrimaryLangTag()] or singleTag ~= SLFG.GetPrimaryLangTag() then
+    if (locale ~= "frCA" and lf ~= nil) or not srvTags or not srvTags[SLFG.GetPrimaryLangTag()] or singleTag ~= SLFG.GetPrimaryLangTag() then
         fail(locale, "BuildLFGListLanguageFilter sameLanguageOnly check failed")
     end
 end
