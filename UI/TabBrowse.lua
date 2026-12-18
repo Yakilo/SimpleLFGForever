@@ -75,7 +75,7 @@ function SLFG.BuildBrowseTab(parent, mode)
                 StopAutoRefresh()
                 return
             end
-            if not SLFG.searchState.searching then
+            if not SLFG.searchState.searching and HasActivitySelection() then
                 SLFG.ExecuteSearch(mode, filters)
             end
         end)
@@ -132,23 +132,17 @@ function SLFG.BuildBrowseTab(parent, mode)
         return selected
     end
 
-    local function EnsurePlayerActivitySelected()
-        if mode ~= "PLAYER" then return end
+    local function HasActivitySelection()
+        return filters.allActivities == true or (type(filters.activityIDs) == "table" and #filters.activityIDs > 0)
+    end
 
-        local choices = SLFG.GetActivityChoices(filters.categoryID or 2)
+    local function EnsurePlayerActivitySelected()
         local selected = GetSelectedChoices()
         if selected[1] and IsActivityVisible(selected[1].id, selected[1].act) then
             filters.activityIDs = CopyTable(selected[1].activityIDs)
             return
         end
-
         filters.activityIDs = {}
-        for _, choice in ipairs(choices) do
-            if IsActivityVisible(choice.id, choice.act) then
-                filters.activityIDs = CopyTable(choice.activityIDs)
-                return
-            end
-        end
     end
     EnsurePlayerActivitySelected()
 
@@ -173,8 +167,7 @@ function SLFG.BuildBrowseTab(parent, mode)
         local selected = GetSelectedChoices()
         local n = #selected
         if n == 0 then
-            panel.actBtn:OverrideText(mode == "PLAYER"
-                and GetCategoryLabel(filters.categoryID or 2) or L.ALL_ACTIVITIES)
+            panel.actBtn:OverrideText(filters.allActivities and L.ALL_ACTIVITIES or L.SELECT_ACTIVITY)
         elseif n == 1 then
             local choice = selected[1]
             panel.actBtn:OverrideText(SLFG.GetActivityIconMarkup(choice.id) .. choice.name)
@@ -184,12 +177,13 @@ function SLFG.BuildBrowseTab(parent, mode)
         end
     end
 
-    local actBtn = UI.CreateWoWDropdown(toolbar, 180, L.ALL_ACTIVITIES, function(_, root)
+    local actBtn = UI.CreateWoWDropdown(toolbar, 180, L.SELECT_ACTIVITY, function(_, root)
         if mode ~= "PLAYER" then
             root:CreateRadio(L.ALL_ACTIVITIES, function()
-                return not (filters.activityIDs and #filters.activityIDs > 0)
+                return filters.allActivities == true and not (filters.activityIDs and #filters.activityIDs > 0)
             end, function()
                 filters.activityIDs = {}
+                filters.allActivities = true
                 UpdateActText()
                 SLFG.RebuildFilteredResults()
             end)
@@ -217,6 +211,7 @@ function SLFG.BuildBrowseTab(parent, mode)
                 root:CreateRadio(item.label, function()
                     return IsChoiceSelected(item)
                 end, function()
+                    filters.allActivities = false
                     filters.activityIDs = {}
                     for _, id in ipairs(item.activityIDs) do
                         filters.activityIDs[#filters.activityIDs + 1] = id
@@ -228,6 +223,7 @@ function SLFG.BuildBrowseTab(parent, mode)
                 root:CreateCheckbox(item.label, function()
                     return IsChoiceSelected(item)
                 end, function()
+                    filters.allActivities = false
                     ToggleChoice(item)
                     UpdateActText()
                     SLFG.RebuildFilteredResults()
@@ -281,7 +277,9 @@ function SLFG.BuildBrowseTab(parent, mode)
     local langBtn
     local function LangChanged()
         langBtn:OverrideText(LangSummary())
-        SLFG.ExecuteSearch(mode, filters)
+        if HasActivitySelection() then
+            SLFG.ExecuteSearch(mode, filters)
+        end
     end
     langBtn = UI.CreateWoWDropdown(toolbar, 140, L.LANG_ALL, function(_, root)
         root:CreateRadio(L.LANG_ALL, function()
@@ -330,6 +328,12 @@ function SLFG.BuildBrowseTab(parent, mode)
     local searchBtn = UI.CreateWoWButton(toolbar, L.BTN_SEARCH, 90, 24)
     searchBtn:SetPoint("TOPRIGHT", toolbar, "TOPRIGHT", 0, -40)
     searchBtn:SetScript("OnClick", function()
+        if not HasActivitySelection() then
+            if UIErrorsFrame and UIErrorsFrame.AddMessage then
+                UIErrorsFrame:AddMessage(L.SELECT_ACTIVITY_REQUIRED, 1, 0.82, 0)
+            end
+            return
+        end
         SLFG.ExecuteSearch(mode, filters)
     end)
 
@@ -467,6 +471,7 @@ function SLFG.BuildBrowseTab(parent, mode)
 
     resetBtn:SetScript("OnClick", function()
         filters.activityIDs = {}
+        filters.allActivities = false
         filters.roles = { TANK = false, HEALER = false, DAMAGER = false }
         filters.sameLanguageOnly = false
         filters.languages = {}
@@ -486,38 +491,118 @@ function SLFG.BuildBrowseTab(parent, mode)
         if noBossesCB then noBossesCB:SetChecked(false) end
         for _, cb in ipairs(classBtns) do cb:SetFilterState(false) end
         searchBox:SetText(""); minLvl:SetText(""); maxLvl:SetText("")
-        actBtn:OverrideText(L.ALL_ACTIVITIES)
+        UpdateActText()
         UpdatePlaystyleText()
         distBtn:OverrideText(L.DISTANCE_ALL)
         SLFG.RebuildFilteredResults()
     end)
 
-    -- 3. Dark Marble Results Well
+    -- 3. Dark Marble Results Well & Animated Searching Overlay
     local well, sf, scrollChild, emptyText = UI.CreateMarbleScrollList(panel)
-    local loadingText = well:CreateFontString(nil, "OVERLAY", "GameFontHighlightLarge")
-    loadingText:SetPoint("CENTER", well, "CENTER", 0, 0)
-    loadingText:Hide()
+
+    local loadingFrame = CreateFrame("Frame", nil, well)
+    loadingFrame:SetSize(260, 130)
+    loadingFrame:SetPoint("CENTER", well, "CENTER", 0, 8)
+    loadingFrame:Hide()
+
+    local function MakeRadarRing(delay)
+        local ring = loadingFrame:CreateTexture(nil, "BACKGROUND")
+        ring:SetSize(66, 66)
+        ring:SetPoint("CENTER", loadingFrame, "CENTER", 0, 16)
+        ring:SetTexture("Interface\\COMMON\\StreamCircle")
+        ring:SetBlendMode("ADD")
+        ring:SetVertexColor(0.0, 0.85, 0.65, 0.65)
+
+        local ag = ring:CreateAnimationGroup()
+        ag:SetLooping("REPEAT")
+        local scale = ag:CreateAnimation("Scale")
+        scale:SetScaleFrom(0.55, 0.55)
+        scale:SetScaleTo(1.75, 1.75)
+        scale:SetDuration(1.4)
+        scale:SetSmoothing("OUT")
+        if delay > 0 then scale:SetStartDelay(delay) end
+        local alpha = ag:CreateAnimation("Alpha")
+        alpha:SetFromAlpha(0.65)
+        alpha:SetToAlpha(0)
+        alpha:SetDuration(1.4)
+        alpha:SetSmoothing("OUT")
+        if delay > 0 then alpha:SetStartDelay(delay) end
+        return ag
+    end
+
+    local ring1Anim = MakeRadarRing(0)
+    local ring2Anim = MakeRadarRing(0.7)
+
+    local spinner = CreateFrame("Frame", nil, loadingFrame, "LoadingSpinnerTemplate")
+    spinner:SetSize(62, 62)
+    spinner:SetPoint("CENTER", loadingFrame, "CENTER", 0, 16)
+
+    local emblem = loadingFrame:CreateTexture(nil, "ARTWORK")
+    emblem:SetSize(32, 32)
+    emblem:SetPoint("CENTER", spinner, "CENTER", 0, 0)
+    emblem:SetTexture(SLFG.ICON_ROUND_TEXTURE)
+
+    local emblemPulse = emblem:CreateAnimationGroup()
+    emblemPulse:SetLooping("BOUNCE")
+    local eAlpha = emblemPulse:CreateAnimation("Alpha")
+    eAlpha:SetFromAlpha(0.8)
+    eAlpha:SetToAlpha(1.0)
+    eAlpha:SetDuration(0.7)
+    eAlpha:SetSmoothing("IN_OUT")
+
+    local loadingText = loadingFrame:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
+    loadingText:SetPoint("TOP", spinner, "BOTTOM", 0, -6)
+    loadingText:SetTextColor(0.0, 0.88, 0.68)
+
+    local loadingSub = loadingFrame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    loadingSub:SetPoint("TOP", loadingText, "BOTTOM", 0, -4)
+    loadingSub:SetTextColor(0.75, 0.78, 0.82)
+
+    local fadeIn = loadingFrame:CreateAnimationGroup()
+    local fAlpha = fadeIn:CreateAnimation("Alpha")
+    fAlpha:SetFromAlpha(0)
+    fAlpha:SetToAlpha(1)
+    fAlpha:SetDuration(0.16)
+
     local loadingTicker
-    local loadingFrames = { "|", "/", "-", "\\" }
-    local loadingFrameIndex = 0
+    local dotStep = 0
+    local dotFrames = { "", ".", "..", "..." }
 
     local function StopLoadingAnimation()
         if loadingTicker then
             loadingTicker:Cancel()
             loadingTicker = nil
         end
-        loadingText:Hide()
+        ring1Anim:Stop()
+        ring2Anim:Stop()
+        emblemPulse:Stop()
+        fadeIn:Stop()
+        loadingFrame:Hide()
     end
 
     local function StartLoadingAnimation()
         if loadingTicker then return end
-        loadingFrameIndex = 0
-        loadingText:Show()
-        loadingTicker = C_Timer.NewTicker(0.18, function()
-            loadingFrameIndex = (loadingFrameIndex % #loadingFrames) + 1
-            loadingText:SetText(L.SEARCHING .. " " .. loadingFrames[loadingFrameIndex])
+        dotStep = 0
+        local sel = GetSelectedChoices()
+        if #sel == 1 then
+            loadingSub:SetText(sel[1].name or "")
+        elseif #sel > 1 then
+            loadingSub:SetText(string.format(L.ACTIVITIES_SELECTED, #sel))
+        elseif filters.allActivities then
+            loadingSub:SetText(L.ALL_ACTIVITIES)
+        else
+            loadingSub:SetText("")
+        end
+        loadingText:SetText(L.SEARCHING)
+        loadingFrame:Show()
+        fadeIn:Play()
+        ring1Anim:Play()
+        ring2Anim:Play()
+        emblemPulse:Play()
+        loadingTicker = C_Timer.NewTicker(0.35, function()
+            dotStep = (dotStep % #dotFrames) + 1
+            loadingText:SetText(L.SEARCHING .. dotFrames[dotStep])
         end)
-        loadingText:SetText(L.SEARCHING .. " " .. loadingFrames[1])
     end
 
     -- 4. Slim Bottom Bar (Quick Apply Role + Note + Result Count)
@@ -555,7 +640,9 @@ function SLFG.BuildBrowseTab(parent, mode)
         filters.autoRefresh = enabled
         if enabled then
             StartAutoRefresh()
-            SLFG.ExecuteSearch(mode, filters)
+            if HasActivitySelection() then
+                SLFG.ExecuteSearch(mode, filters)
+            end
         else
             StopAutoRefresh()
         end
@@ -683,6 +770,7 @@ function SLFG.BuildBrowseTab(parent, mode)
         button:SetScript("OnClick", function()
             filters.categoryID = categoryData.id
             filters.activityIDs = {}
+            filters.allActivities = false
             EnsurePlayerActivitySelected()
             catBtn:SetText(categoryData.label)
             UpdateActText()
@@ -1082,6 +1170,14 @@ function SLFG.BuildBrowseTab(parent, mode)
         end
 
         StopLoadingAnimation()
+        if not HasActivitySelection() and not SLFG.searchState.searching then
+            countText:SetText(string.format(L.RESULTS_COUNT, 0))
+            HideRows()
+            emptyText:SetText(L.SELECT_ACTIVITY_HINT)
+            emptyText:Show()
+            return
+        end
+
         local results = SLFG.searchState.results or {}
         countText:SetText(string.format(L.RESULTS_COUNT, #results))
         if #results == 0 then
@@ -1318,11 +1414,15 @@ function SLFG.BuildBrowseTab(parent, mode)
 
     function panel:OnShowTab()
         SLFG.searchState.lastSearchMode = mode
-        SLFG.RebuildFilteredResults()
+        if HasActivitySelection() then
+            SLFG.RebuildFilteredResults()
+        end
         RefreshRows()
         if filters.autoRefresh then
             StartAutoRefresh()
-            SLFG.ExecuteSearch(mode, filters)
+            if HasActivitySelection() then
+                SLFG.ExecuteSearch(mode, filters)
+            end
         end
     end
 

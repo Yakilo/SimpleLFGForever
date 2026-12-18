@@ -48,6 +48,7 @@ local CHAR_DEFAULTS = {
     groupSearchFilters = {
         categoryID = 2,
         activityIDs = {},
+        allActivities = false,
         playstyles = {},
         autoRefresh = false,
         roles = { TANK = false, HEALER = false, DAMAGER = false },
@@ -65,6 +66,7 @@ local CHAR_DEFAULTS = {
     playerSearchFilters = {
         categoryID = 2,
         activityIDs = {},
+        allActivities = false,
         playstyles = {},
         autoRefresh = false,
         roles = { TANK = false, HEALER = false, DAMAGER = false },
@@ -83,6 +85,7 @@ local CHAR_DEFAULTS = {
         mode = "GROUP", -- "GROUP" or "SOLO"
         categoryID = 2,
         activityIDs = {},
+        allActivities = false,
         generalPlaystyle = nil,
         roles = { TANK = true, HEALER = true, DAMAGER = true },
         note = "",
