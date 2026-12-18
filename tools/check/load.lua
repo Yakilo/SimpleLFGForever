@@ -80,10 +80,10 @@ local function check(locale)
     end
     _G.C_LFGList = {
         GetAvailableLanguageSearchFilter = function() return { "deDE", "enUS", "frFR" } end,
-        GetDefaultLanguageSearchFilter = function() return { deDE = true } end,
+        GetDefaultLanguageSearchFilter = function() return { [locale] = true } end,
     }
     local lf, srvTags, singleTag = SLFG.BuildLFGListLanguageFilter({ sameLanguageOnly = true, languages = {} })
-    if lf ~= nil or not srvTags or not srvTags.DE or singleTag ~= "DE" then
+    if lf ~= nil or not srvTags or not srvTags[SLFG.GetPrimaryLangTag()] or singleTag ~= SLFG.GetPrimaryLangTag() then
         fail(locale, "BuildLFGListLanguageFilter sameLanguageOnly check failed")
     end
 end
