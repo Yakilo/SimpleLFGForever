@@ -1368,10 +1368,7 @@ function SLFG.BuildBrowseTab(parent, mode)
     end
 
     panel:HookScript("OnHide", StopAutoRefresh)
-    panel:HookScript("OnHide", function()
-        renderGeneration = renderGeneration + 1
-        StopLoadingAnimation()
-    end)
+    panel:HookScript("OnHide", StopLoadingAnimation)
 
     SLFG:On("DUNGEON_LEVELS_SETTING_CHANGED", function()
         local selectedActivity = filters.activityIDs and filters.activityIDs[1]

@@ -3,7 +3,7 @@ max_line_length = false
 exclude_files = { "tools/" }
 ignore = { "131", "21.", "23.", "311", "42.", "43.", "542", "6.." }
 allow_defined_top = true
-allow_defined = true
+allow_defined = false
 
 globals = {
     "StaticPopupDialogs",
