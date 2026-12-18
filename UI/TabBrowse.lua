@@ -155,7 +155,7 @@ function SLFG.BuildBrowseTab(parent, mode)
     local function GetCategoryLabel(categoryID)
         return GetOptionLabel(GetAvailableCategories(), "id", categoryID, L.CATEGORY_DUNGEONS)
     end
-    local catBtn
+    local catBtn, UpdateActText
     catBtn = UI.CreateWoWDropdown(toolbar, 140, GetCategoryLabel(filters.categoryID or 2), function(_, root)
         for _, category in ipairs(GetAvailableCategories()) do
             local choices = SLFG.GetActivityChoices(category.id)
@@ -177,7 +177,7 @@ function SLFG.BuildBrowseTab(parent, mode)
     catBtn:OverrideText(GetCategoryLabel(filters.categoryID or 2))
     panel.catBtn = catBtn
 
-    local function UpdateActText()
+    UpdateActText = function()
         local selected = GetSelectedChoices()
         local n = #selected
         if n == 0 then
