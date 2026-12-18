@@ -146,7 +146,6 @@ function SLFG.BuildBrowseTab(parent, mode)
     end
     EnsurePlayerActivitySelected()
 
-    local categoryPicker
     -- 1. Two-Row Top Toolbar (prevents neighboring dropdowns from clipping)
     local toolbar = CreateFrame("Frame", nil, panel)
     toolbar:SetHeight(68)
@@ -156,11 +155,26 @@ function SLFG.BuildBrowseTab(parent, mode)
     local function GetCategoryLabel(categoryID)
         return GetOptionLabel(GetAvailableCategories(), "id", categoryID, L.CATEGORY_DUNGEONS)
     end
-    local catBtn = UI.CreateWoWButton(toolbar, GetCategoryLabel(filters.categoryID or 2), 108, 24)
-    catBtn:SetPoint("TOPLEFT", toolbar, "TOPLEFT", 0, -4)
-    catBtn:SetScript("OnClick", function()
-        if categoryPicker then categoryPicker:Show() end
+    local catBtn
+    catBtn = UI.CreateWoWDropdown(toolbar, 140, GetCategoryLabel(filters.categoryID or 2), function(_, root)
+        for _, category in ipairs(GetAvailableCategories()) do
+            local choices = SLFG.GetActivityChoices(category.id)
+            local iconPrefix = choices[1] and SLFG.GetActivityIconMarkup(choices[1].id) or ""
+            root:CreateRadio(iconPrefix .. category.label, function()
+                return (filters.categoryID or 2) == category.id
+            end, function()
+                filters.categoryID = category.id
+                filters.activityIDs = {}
+                filters.allActivities = false
+                EnsurePlayerActivitySelected()
+                catBtn:OverrideText(category.label)
+                UpdateActText()
+                SLFG.RebuildFilteredResults()
+            end)
+        end
     end)
+    catBtn:SetPoint("TOPLEFT", toolbar, "TOPLEFT", 0, -4)
+    catBtn:OverrideText(GetCategoryLabel(filters.categoryID or 2))
     panel.catBtn = catBtn
 
     local function UpdateActText()
@@ -177,7 +191,7 @@ function SLFG.BuildBrowseTab(parent, mode)
         end
     end
 
-    local actBtn = UI.CreateWoWDropdown(toolbar, 180, L.SELECT_ACTIVITY, function(_, root)
+    local actBtn = UI.CreateWoWDropdown(toolbar, 210, L.SELECT_ACTIVITY, function(_, root)
         if mode ~= "PLAYER" then
             root:CreateRadio(L.ALL_ACTIVITIES, function()
                 return filters.allActivities == true and not (filters.activityIDs and #filters.activityIDs > 0)
@@ -658,147 +672,12 @@ function SLFG.BuildBrowseTab(parent, mode)
     end
     panel:UpdateListAnchor()
 
-    local roleButtons = { TANK = tBtn, HEALER = hBtn, DAMAGER = dBtn }
-    categoryPicker = CreateFrame("Frame", nil, panel, "BackdropTemplate")
-    categoryPicker:SetAllPoints(panel)
-    categoryPicker:SetFrameLevel(panel:GetFrameLevel() + 5)
-    categoryPicker:EnableMouse(true)
-    categoryPicker:SetBackdrop({
-        bgFile = "Interface\\Buttons\\WHITE8X8",
-        edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
-        edgeSize = 12,
-        insets = { left = 3, right = 3, top = 3, bottom = 3 },
-    })
-    categoryPicker:SetBackdropColor(0.055, 0.045, 0.035, 0.98)
-    categoryPicker:SetBackdropBorderColor(0.58, 0.39, 0.12, 1)
-
-    local pickerTitle = categoryPicker:CreateFontString(nil, "ARTWORK", "GameFontNormalLarge")
-    pickerTitle:SetPoint("TOP", categoryPicker, "TOP", 0, -14)
-    pickerTitle:SetText(mode == "GROUP" and L.TAB_FIND_GROUPS or L.TAB_FIND_PLAYERS)
-    pickerTitle:SetTextColor(1, 0.82, 0)
-
-    local roleStrip = CreateFrame("Frame", nil, categoryPicker, "BackdropTemplate")
-    roleStrip:SetPoint("TOPLEFT", categoryPicker, "TOPLEFT", 8, -38)
-    roleStrip:SetPoint("TOPRIGHT", categoryPicker, "TOPRIGHT", -8, -38)
-    roleStrip:SetHeight(52)
-    roleStrip:SetBackdrop({
-        bgFile = "Interface\\Buttons\\WHITE8X8",
-        edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
-        edgeSize = 10,
-        insets = { left = 3, right = 3, top = 3, bottom = 3 },
-    })
-    roleStrip:SetBackdropColor(0.12, 0.09, 0.06, 1)
-    roleStrip:SetBackdropBorderColor(0.31, 0.23, 0.12, 1)
-
-    local prevRoleButton
-    for _, role in ipairs({ "TANK", "HEALER", "DAMAGER" }) do
-        local roleKey = role
-        local roleButton = UI.CreateRoleIconToggle(roleStrip, roleKey, 40, function(state)
-            filters.roles[roleKey] = state or false
-            roleButtons[roleKey]:SetFilterState(state)
-            SLFG.RebuildFilteredResults()
-        end, roleKey == "TANK" and L.ROLE_TANK or (roleKey == "HEALER" and L.ROLE_HEALER or L.ROLE_DAMAGER), true)
-        if prevRoleButton then
-            roleButton:SetPoint("LEFT", prevRoleButton, "RIGHT", 28, 0)
-        else
-            roleButton:SetPoint("CENTER", roleStrip, "CENTER", -68, 0)
-        end
-        roleButton:SetFilterState(filters.roles[role])
-        prevRoleButton = roleButton
-    end
-
-    local cardColors = {
-        dungeon = { 0.19, 0.13, 0.07 },
-        raid = { 0.24, 0.075, 0.035 },
-        quest = { 0.27, 0.17, 0.07 },
-        battleground = { 0.15, 0.19, 0.07 },
-        custom = { 0.055, 0.19, 0.11 },
-        default = { 0.16, 0.12, 0.08 },
-    }
-
-    local function GetCategoryColor(category)
-        local name = string.lower(category.label)
-        if category.id == 2 or name:find("dungeon") or name:find("verlies") then return cardColors.dungeon end
-        if category.id == 114 or name:find("raid") or name:find("schlachtzug") then return cardColors.raid end
-        if name:find("quest") or name:find("zone") or name:find("gebiet") then return cardColors.quest end
-        if name:find("battleground") or name:find("schlachtfeld") then return cardColors.battleground end
-        if name:find("custom") or name:find("benutzer") then return cardColors.custom end
-        return cardColors.default
-    end
-
-    for index, category in ipairs(GetAvailableCategories()) do
-        local categoryData = category
-        local cardIndex = index
-        local button = CreateFrame("Button", nil, categoryPicker, "BackdropTemplate")
-        button:SetHeight(44)
-        button:SetPoint("TOPLEFT", categoryPicker, "TOPLEFT", 12, -100 - ((cardIndex - 1) * 51))
-        button:SetPoint("TOPRIGHT", categoryPicker, "TOPRIGHT", -12, -100 - ((cardIndex - 1) * 51))
-        button:SetBackdrop({
-            bgFile = "Interface\\Buttons\\WHITE8X8",
-            edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
-            edgeSize = 10,
-            insets = { left = 3, right = 3, top = 3, bottom = 3 },
-        })
-        local color = GetCategoryColor(categoryData)
-        button:SetBackdropColor(color[1], color[2], color[3], 1)
-        button:SetBackdropBorderColor(0.36, 0.27, 0.14, 1)
-
-        local categoryChoices = SLFG.GetActivityChoices(categoryData.id)
-        local icon = button:CreateFontString(nil, "ARTWORK", "GameFontNormalLarge")
-        icon:SetPoint("LEFT", button, "LEFT", 12, 0)
-        icon:SetWidth(42)
-        icon:SetJustifyH("CENTER")
-        if categoryChoices[1] then
-            icon:SetText(SLFG.GetActivityIconMarkup(categoryChoices[1].id, 36))
-        end
-
-        local label = button:CreateFontString(nil, "ARTWORK", "GameFontNormalLarge")
-        label:SetPoint("LEFT", icon, "RIGHT", 8, 0)
-        label:SetPoint("RIGHT", button, "RIGHT", -10, 0)
-        label:SetJustifyH("LEFT")
-        label:SetText(categoryData.label)
-        label:SetTextColor(1, 0.82, 0)
-
-        button:SetScript("OnEnter", function(self)
-            self:SetBackdropColor(math.min(color[1] + 0.07, 1), math.min(color[2] + 0.07, 1), math.min(color[3] + 0.07, 1), 1)
-            self:SetBackdropBorderColor(0.83, 0.63, 0.25, 1)
-        end)
-        button:SetScript("OnLeave", function(self)
-            self:SetBackdropColor(color[1], color[2], color[3], 1)
-            self:SetBackdropBorderColor(0.36, 0.27, 0.14, 1)
-        end)
-        button:SetScript("OnClick", function()
-            filters.categoryID = categoryData.id
-            filters.activityIDs = {}
-            filters.allActivities = false
-            EnsurePlayerActivitySelected()
-            catBtn:SetText(categoryData.label)
-            UpdateActText()
-            categoryPicker:Hide()
-            SLFG.RebuildFilteredResults()
-        end)
-    end
-
-    local pickerBackButton = UI.CreateWoWButton(categoryPicker, L.BTN_BACK, 126, 28)
-    pickerBackButton:SetPoint("BOTTOMLEFT", categoryPicker, "BOTTOMLEFT", 14, 10)
-    pickerBackButton:SetScript("OnClick", function() categoryPicker:Hide() end)
-
-    local pickerListingButton = UI.CreateWoWButton(categoryPicker, L.TAB_LISTING, 126, 28)
-    pickerListingButton:SetPoint("BOTTOMRIGHT", categoryPicker, "BOTTOMRIGHT", -14, 10)
-    pickerListingButton:SetScript("OnClick", function()
-        categoryPicker:Hide()
-        SLFG.SelectTab(4)
-    end)
-
-    categoryPicker:Hide()
-
     -- 5. Pooled Visual Rows (54px)
     local rowPool = {}
     local ROW_H = 54
     local MEMBER_ICON_SIZE = mode == "GROUP" and 32 or 20
     local MEMBER_SLOT_SPACING = mode == "GROUP" and 42 or 23
     local MEMBER_TEXT_RIGHT_OFFSET = mode == "GROUP" and 450 or 334
-    local renderGeneration = 0
 
     local function IsLargeGroup(entry)
         return (entry.maxMembers or 5) > 5 or (entry.numMembers or 1) > 5
