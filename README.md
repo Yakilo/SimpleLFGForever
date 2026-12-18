@@ -73,6 +73,11 @@ SimpleLFGForever/
 
 Other LFG addons can interoperate with Simple LFG Forever using the `SLFGF1` addon message protocol. See [DOCS/PROTOCOL.md](DOCS/PROTOCOL.md) for the full specification.
 
+## Build & Release
+
+- **CI Checks**: Every push and pull request runs `bash tools/check/all.sh` (Lua 5.1 syntax, `luacheck`, headless data/locale load check, LF line-ending check, and release ZIP validation).
+- **CurseForge & GitHub Release**: Pushing a version tag (e.g. `git tag v1.0.0 && git push origin v1.0.0`) or running the **Release to CurseForge** workflow manually packages `SimpleLFGForever-<version>.zip` via `tools/release_curseforge.py` and publishes it to CurseForge (Project ID `1883982`) and GitHub Releases. Requires the `CURSEFORGE_TOKEN` repository secret.
+
 ## License
 
 [MIT](LICENSE)

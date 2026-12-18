@@ -16,7 +16,7 @@ local LOCALE_TO_TAG = {
     zhTW = "ZH",
 }
 
-SLFG.SUPPORTED_LANG_TAGS = { "DE", "EN", "FR", "ES", "IT", "PT", "RU" }
+SLFG.SUPPORTED_LANG_TAGS = { "DE", "EN", "FR", "ES", "IT", "PT", "RU", "KO", "ZH" }
 
 function SLFG.GetClientLocale()
     if type(GetLocale) == "function" then
