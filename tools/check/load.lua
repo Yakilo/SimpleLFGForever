@@ -79,7 +79,7 @@ local function check(locale)
         fail(locale, "FormatDistance failed")
     end
     _G.C_LFGList = {
-        GetAvailableLanguageSearchFilter = function() return { "deDE", "enUS", "frFR" } end,
+        GetAvailableLanguageSearchFilter = function() return { "deDE", "enUS", "frFR", locale } end,
         GetDefaultLanguageSearchFilter = function() return { [locale] = true } end,
     }
     local lf, srvTags, singleTag = SLFG.BuildLFGListLanguageFilter({ sameLanguageOnly = true, languages = {} })
