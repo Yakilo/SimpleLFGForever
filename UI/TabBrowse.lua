@@ -60,6 +60,10 @@ function SLFG.BuildBrowseTab(parent, mode)
     filters.playstyles = filters.playstyles or {}
     local autoRefreshTicker
 
+    local function HasActivitySelection()
+        return filters.allActivities == true or (type(filters.activityIDs) == "table" and #filters.activityIDs > 0)
+    end
+
     local function StopAutoRefresh()
         if autoRefreshTicker then
             autoRefreshTicker:Cancel()
@@ -130,10 +134,6 @@ function SLFG.BuildBrowseTab(parent, mode)
             if IsChoiceSelected(choice) then selected[#selected + 1] = choice end
         end
         return selected
-    end
-
-    local function HasActivitySelection()
-        return filters.allActivities == true or (type(filters.activityIDs) == "table" and #filters.activityIDs > 0)
     end
 
     local function EnsurePlayerActivitySelected()
