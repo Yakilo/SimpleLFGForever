@@ -70,8 +70,6 @@ function SLFG.BuildListingTab(parent)
         wipe(eligibleActivities)
         for _, item in ipairs(allActivities) do
             if IsActivityAllowed(item.act) then
-                item.label = SLFG.GetActivityIconMarkup(item.id)
-                    .. string.format("%s (%d-%d)", item.name, item.act.min, item.act.max)
                 sortedActivities[#sortedActivities + 1] = item
                 eligibleActivities[item.id] = true
             end
@@ -103,51 +101,13 @@ function SLFG.BuildListingTab(parent)
         playstyleBtn:OverrideText(SLFG.GetPlaystyleName(listing.generalPlaystyle))
     end
 
-    local actBtn
-    actBtn = UI.CreateWoWDropdown(panel, 668, L.ALL_ACTIVITIES, function(_, root)
-        root:CreateButton(L.ALL_ACTIVITIES, function()
-            listing.activityIDs = {}
-            panel:RefreshActivityRows()
-            actBtn:OverrideText(L.ALL_ACTIVITIES)
-        end)
-
-        for _, item in ipairs(sortedActivities) do
-            root:CreateCheckbox(item.label, function()
-                for _, sel in ipairs(listing.activityIDs or {}) do
-                    if sel == item.id then return true end
-                end
-                return false
-            end, function()
-                listing.activityIDs = listing.activityIDs or {}
-                local idx
-                for i, v in ipairs(listing.activityIDs) do
-                    if v == item.id then idx = i; break end
-                end
-                if idx then table.remove(listing.activityIDs, idx) else listing.activityIDs[#listing.activityIDs + 1] = item.id end
-                panel:RefreshActivityRows()
-                local n = #(listing.activityIDs or {})
-                local label = n == 0 and L.ALL_ACTIVITIES or string.format(L.ACTIVITIES_SELECTED, n)
-                if n > 0 then label = SLFG.GetActivityIconMarkup(listing.activityIDs[1]) .. label end
-                actBtn:OverrideText(label)
-            end)
-        end
-    end)
-    actBtn:SetPoint("TOPLEFT", playstyleBtn, "BOTTOMLEFT", 0, -8)
-
-    local function UpdateActText()
-        local n = #(listing.activityIDs or {})
-        local label = n == 0 and L.ALL_ACTIVITIES or string.format(L.ACTIVITIES_SELECTED, n)
-        if n > 0 then label = SLFG.GetActivityIconMarkup(listing.activityIDs[1]) .. label end
-        actBtn:OverrideText(label)
-    end
-
     local rolesLbl = panel:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
     rolesLbl:SetPoint("BOTTOMLEFT", panel, "BOTTOMLEFT", 14, 88)
     rolesLbl:SetText(listing.mode == "GROUP" and L.ROLES_NEEDED or L.ROLES_OFFERED)
     panel.rolesLabel = rolesLbl
 
     local listWell = CreateFrame("Frame", nil, panel, "InsetFrameTemplate")
-    listWell:SetPoint("TOPLEFT", actBtn, "BOTTOMLEFT", 0, -8)
+    listWell:SetPoint("TOPLEFT", playstyleBtn, "BOTTOMLEFT", 0, -8)
     listWell:SetPoint("RIGHT", panel, "RIGHT", -14, 0)
     listWell:SetPoint("BOTTOMLEFT", rolesLbl, "TOPLEFT", 0, 8)
 
@@ -160,6 +120,9 @@ function SLFG.BuildListingTab(parent)
     sf:SetScrollChild(child)
     sf:HookScript("OnSizeChanged", function()
         child:SetWidth(math.max(1, sf:GetWidth()))
+        if panel.RefreshActivityRows then
+            panel:RefreshActivityRows()
+        end
     end)
 
     local activityRows = {}
@@ -175,16 +138,16 @@ function SLFG.BuildListingTab(parent)
             end
         end
         panel:RefreshActivityRows()
-        UpdateActText()
     end)
 
-    for i, item in ipairs(allActivities) do
+    for _, item in ipairs(allActivities) do
         local row = CreateFrame("CheckButton", nil, child, "UICheckButtonTemplate")
-        row:SetPoint("TOPLEFT", 8, -30 - (i - 1) * 25)
         row:SetSize(24, 24)
+        row.Text:SetJustifyH("LEFT")
+        row.Text:SetWordWrap(false)
         row.Text:SetText(SLFG.GetActivityIconMarkup(item.id)
             .. string.format("%s  |cff00d1b2(%d-%d)|r", item.name, item.act.min, item.act.max))
-        row:SetScript("OnClick", function(self)
+        row:SetScript("OnClick", function()
             listing.activityIDs = listing.activityIDs or {}
             local found
             for j, id in ipairs(listing.activityIDs) do
@@ -192,7 +155,6 @@ function SLFG.BuildListingTab(parent)
             end
             if found then table.remove(listing.activityIDs, found) else listing.activityIDs[#listing.activityIDs + 1] = item.id end
             panel:RefreshActivityRows()
-            UpdateActText()
         end)
         activityRows[item.id] = row
     end
@@ -200,14 +162,20 @@ function SLFG.BuildListingTab(parent)
     function panel:RefreshActivityRows()
         local n = #(listing.activityIDs or {})
         allCB:SetChecked(n > 0 and n >= #sortedActivities)
+        local availWidth = math.max(520, child:GetWidth() or 0)
+        local colWidth = math.floor((availWidth - 16) / 2)
+        local textWidth = math.max(160, colWidth - 32)
         local visibleIndex = 0
         for _, item in ipairs(allActivities) do
             local id = item.id
             local row = activityRows[id]
             row:SetShown(eligibleActivities[id] == true)
             if eligibleActivities[id] then
+                local col = visibleIndex % 2
+                local rowIdx = math.floor(visibleIndex / 2)
                 row:ClearAllPoints()
-                row:SetPoint("TOPLEFT", 8, -30 - visibleIndex * 25)
+                row:SetPoint("TOPLEFT", child, "TOPLEFT", 8 + col * colWidth, -32 - rowIdx * 25)
+                row.Text:SetWidth(textWidth)
                 visibleIndex = visibleIndex + 1
             end
             local checked = false
@@ -216,21 +184,19 @@ function SLFG.BuildListingTab(parent)
             end
             row:SetChecked(checked)
         end
-        child:SetHeight(30 + visibleIndex * 25)
+        local totalRows = math.ceil(visibleIndex / 2)
+        child:SetHeight(32 + totalRows * 25 + 6)
     end
 
     panel:RefreshActivityRows()
-    UpdateActText()
 
     SLFG:On("DUNGEON_LEVELS_SETTING_CHANGED", function()
         RefreshAvailableActivities()
         panel:RefreshActivityRows()
-        UpdateActText()
     end)
     panel:HookScript("OnShow", function()
         RefreshAvailableActivities()
         panel:RefreshActivityRows()
-        UpdateActText()
     end)
 
     local rT = UI.CreateRoleIconToggle(panel, "TANK", 34, function(v) listing.roles.TANK = v end, L.ROLE_TANK)

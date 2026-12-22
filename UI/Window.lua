@@ -359,20 +359,10 @@ local function BuildMainWindow()
             GameTooltip:AddDoubleLine(string.format(L.NET_TOOLTIP_CHANNEL, chLabel),
                 txRx, 0.9, 0.9, 0.9, rCol, gCol, bCol)
         end
-        local names = {}
-        local nowT = (type(time) == "function" and time()) or 0
-        for _, u in pairs(SLFG.addonUsers or {}) do
-            if (nowT - (u.seenAt or 0)) <= 600 and u.name then
-                names[#names + 1] = u.name
-            end
-        end
-        if #names > 0 then
-            table.sort(names)
-            local shown = {}
-            for i = 1, math.min(#names, 10) do shown[i] = names[i] end
-            if #names > 10 then shown[#shown + 1] = "+" .. (#names - 10) end
+        if SLFG.GetUserStats then
+            local _, _, online = SLFG.GetUserStats()
             GameTooltip:AddLine(" ")
-            GameTooltip:AddLine(table.concat(shown, ", "), 0.85, 0.85, 0.85, true)
+            GameTooltip:AddLine(string.format(L.NET_TOOLTIP_ONLINE, online), 0.85, 0.85, 0.85)
         end
         GameTooltip:AddLine(" ")
         GameTooltip:AddLine(L.NET_TOOLTIP_HINT, 0.6, 0.6, 0.6, true)
