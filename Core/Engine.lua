@@ -17,11 +17,22 @@ SLFG.applicants = {}       -- [key] = { key, name, whisperTarget, classFile, lev
 SLFG.myApplications = {}   -- [key] = { leaderKey, leaderName, activityID, roles, note, status, appliedAt }
 SLFG.groupOffers = {}      -- [key] = { key, leaderName, classFile, groupCounts, activityID, lang, note, receivedAt }
 SLFG.whisperedLeaders = {} -- [key] = true
+SLFG.autoFillInvited = {}  -- [key] = invitedAt
+SLFG.autoFillAssignedRoles = {} -- [key] = "TANK" | "HEALER" | "DAMAGER"
+SLFG.autoFillSession = {
+    active = false,
+    myRole = nil,
+    pending = {}, -- [key] = { name, classFile, role, invitedAt }
+    failed = {},  -- [key] = true
+    ticker = nil,
+}
 
 SLFG.searchState = {
     searching = false,
     lastSearchMode = "GROUP",
     results = {},
+    recommendedPool = {},
+    recommendedTier = nil,
     lockdown = false,
 }
 
@@ -160,17 +171,32 @@ function SLFG.BroadcastPresenceThrottled(minGap)
     end
 end
 
+local function ApplyBlizzardSoloRoles(roles)
+    if type(C_LFGListRoles) ~= "table" or type(C_LFGListRoles.SetRoles) ~= "function" then
+        return
+    end
+    pcall(C_LFGListRoles.SetRoles, {
+        tank = roles and roles.TANK == true or false,
+        healer = roles and roles.HEALER == true or false,
+        dps = roles and roles.DAMAGER == true or false,
+    })
+end
+
 function SLFG.PublishOwnListing(mode, categoryID, activityIDs, roles, note, generalPlaystyle)
     local cdb = SLFG.GetCharDB()
-    cdb.ownListing = {
-        active = true,
-        mode = mode or "GROUP",
-        categoryID = categoryID or 2,
-        activityIDs = CopyTable(activityIDs or {}),
-        generalPlaystyle = generalPlaystyle,
-        roles = CopyTable(roles or { TANK = true, HEALER = true, DAMAGER = true }),
-        note = note or "",
-    }
+    local ownListing = cdb.ownListing or {}
+    ownListing.active = true
+    ownListing.mode = mode or "GROUP"
+    ownListing.categoryID = categoryID or 2
+    ownListing.activityIDs = CopyTable(activityIDs or {})
+    ownListing.generalPlaystyle = generalPlaystyle
+    local srcRoles = roles or { TANK = true, HEALER = true, DAMAGER = true }
+    ownListing.roles = ownListing.roles or {}
+    ownListing.roles.TANK = srcRoles.TANK == true
+    ownListing.roles.HEALER = srcRoles.HEALER == true
+    ownListing.roles.DAMAGER = srcRoles.DAMAGER == true
+    ownListing.note = note or ""
+    cdb.ownListing = ownListing
 
     -- Publish the native Blizzard LFG listing too.  This keeps the entry visible
     -- to players using the normal Group Finder, while Simple LFG's own mesh
@@ -180,6 +206,9 @@ function SLFG.PublishOwnListing(mode, categoryID, activityIDs, roles, note, gene
        and type(C_LFGList.CreateListing) == "function"
        and type(C_LFGList.UpdateListing) == "function"
        and type(C_LFGList.HasActiveEntryInfo) == "function" then
+        if ownListing.mode == "SOLO" then
+            ApplyBlizzardSoloRoles(ownListing.roles)
+        end
         local acts = CopyTable(activityIDs or {})
         if #acts == 0 then acts = nil end
         local listingInfo = {
@@ -191,8 +220,14 @@ function SLFG.PublishOwnListing(mode, categoryID, activityIDs, roles, note, gene
         local okHas, hasActive = pcall(C_LFGList.HasActiveEntryInfo)
         if okHas and hasActive then
             pcall(C_LFGList.UpdateListing, listingInfo)
+            if ownListing.mode == "SOLO" then
+                ApplyBlizzardSoloRoles(ownListing.roles)
+            end
         elseif acts and #acts > 0 then
             pcall(C_LFGList.CreateListing, listingInfo)
+            if ownListing.mode == "SOLO" then
+                ApplyBlizzardSoloRoles(ownListing.roles)
+            end
         end
     end
 
@@ -588,6 +623,486 @@ function SLFG.ExecuteSearch(mode, filters)
     end)
 end
 
+-------------------------------------------------------------------------------
+-- Group Composition, Proximity Tiers & Auto-Fill (5-Player Dungeon Group)
+-------------------------------------------------------------------------------
+local PURE_DPS_CLASSES = {
+    HUNTER = true,
+    ROGUE = true,
+    MAGE = true,
+    WARLOCK = true,
+}
+
+local function DetectUnitRole(unit, classFile)
+    if type(UnitGroupRolesAssigned) == "function" then
+        local ok, assigned = pcall(UnitGroupRolesAssigned, unit)
+        if ok and (assigned == "TANK" or assigned == "HEALER" or assigned == "DAMAGER") then
+            return assigned
+        end
+    end
+    if unit == "player" then
+        local tank, healer, dps = false, false, false
+        if type(C_LFGListRoles) == "table" and type(C_LFGListRoles.GetRoles) == "function" then
+            local ok, r = pcall(C_LFGListRoles.GetRoles)
+            if ok and type(r) == "table" then
+                tank = r.tank == true
+                healer = r.healer == true
+                dps = r.dps == true
+            end
+        end
+        if not (tank or healer or dps) then
+            local cdb = SLFG.GetCharDB()
+            local r = cdb and ((cdb.ownListing and cdb.ownListing.roles) or cdb.myRoles)
+            if type(r) == "table" then
+                tank = r.TANK == true
+                healer = r.HEALER == true
+                dps = r.DAMAGER == true
+            end
+        end
+        local count = (tank and 1 or 0) + (healer and 1 or 0) + (dps and 1 or 0)
+        if count == 1 then
+            if tank then return "TANK" end
+            if healer then return "HEALER" end
+            return "DAMAGER"
+        end
+    end
+    if classFile and PURE_DPS_CLASSES[classFile] then
+        return "DAMAGER"
+    end
+    return nil
+end
+
+function SLFG.GetCurrentGroupComposition(myRoleOverride)
+    local classes = {}
+    local memberKeys = {}
+    local roleCounts = { TANK = 0, HEALER = 0, DAMAGER = 0 }
+    local totalMembers = 0
+
+    local units = {}
+    local inRaid = type(IsInRaid) == "function" and IsInRaid()
+    local inGroup = type(IsInGroup) == "function" and IsInGroup()
+    local numMembers = (type(GetNumGroupMembers) == "function" and GetNumGroupMembers()) or 0
+
+    if inRaid and numMembers > 0 then
+        for i = 1, numMembers do
+            units[#units + 1] = "raid" .. i
+        end
+    else
+        units[1] = "player"
+        if inGroup and numMembers > 1 then
+            for i = 1, numMembers - 1 do
+                units[#units + 1] = "party" .. i
+            end
+        end
+    end
+
+    for _, unit in ipairs(units) do
+        local exists = (unit == "player") or (type(UnitExists) == "function" and UnitExists(unit))
+        if exists then
+            totalMembers = totalMembers + 1
+            local classFile = (type(UnitClass) == "function" and select(2, UnitClass(unit))) or nil
+            if classFile and classFile ~= "" then
+                classes[classFile] = true
+            end
+            local uName = (type(UnitName) == "function" and UnitName(unit)) or nil
+            local key = uName and SLFG.CanonicalKey(uName)
+            if key then
+                memberKeys[key] = true
+            end
+            local role = (unit == "player" and (myRoleOverride == "TANK" or myRoleOverride == "HEALER" or myRoleOverride == "DAMAGER"))
+                and myRoleOverride
+                or DetectUnitRole(unit, classFile)
+            if role and roleCounts[role] ~= nil then
+                roleCounts[role] = roleCounts[role] + 1
+            end
+        end
+    end
+
+    if totalMembers < 1 then totalMembers = 1 end
+
+    local needTank = math.max(0, 1 - roleCounts.TANK)
+    local needHealer = math.max(0, 1 - roleCounts.HEALER)
+    local needDPS = math.max(0, 3 - roleCounts.DAMAGER)
+    local slotsRemaining = math.max(0, 5 - totalMembers)
+
+    return {
+        totalMembers = totalMembers,
+        slotsRemaining = slotsRemaining,
+        classes = classes,
+        memberKeys = memberKeys,
+        roleCounts = roleCounts,
+        needCounts = {
+            TANK = needTank,
+            HEALER = needHealer,
+            DAMAGER = needDPS,
+        },
+        neededRoles = {
+            TANK = needTank > 0,
+            HEALER = needHealer > 0,
+            DAMAGER = needDPS > 0,
+        },
+    }
+end
+
+function SLFG.GetProximityTier(entry)
+    if not entry then return 5 end
+    if entry.distStatus == "inside" or entry.inDungeonZone == true then
+        return 1
+    end
+    if type(entry.distMeters) == "number" then
+        if entry.distMeters <= 1200 then return 1 end
+        if entry.distMeters <= 2500 then return 2 end
+        if entry.distMeters <= 4500 then return 3 end
+        if entry.distStatus ~= "continent" and entry.distStatus ~= "unknown" then
+            return 4
+        end
+    end
+    return 5
+end
+
+local function CandidateFillsRole(entry, role)
+    if not entry then return false end
+    if entry.rolesKnown == false or type(entry.roles) ~= "table" then
+        return role == "DAMAGER"
+    end
+    return entry.roles[role] == true
+end
+
+local function CandidateFillsAnyNeededRole(entry, neededRoles)
+    if not neededRoles then return true end
+    if neededRoles.TANK and CandidateFillsRole(entry, "TANK") then return true end
+    if neededRoles.HEALER and CandidateFillsRole(entry, "HEALER") then return true end
+    if neededRoles.DAMAGER and CandidateFillsRole(entry, "DAMAGER") then return true end
+    return false
+end
+
+local AUTOFILL_INVITE_COOLDOWN = 60
+local AUTOFILL_PENDING_TIMEOUT = 15
+
+local function BuildSystemErrorPatterns()
+    local keys = {
+        "ERR_DECLINE_GROUP_S",
+        "ERR_ALREADY_IN_GROUP_S",
+        "ERR_CHAT_PLAYER_NOT_FOUND_S",
+        "ERR_IGNORING_YOU_S",
+        "ERR_PLAYER_BUSY_S",
+        "ERR_BAD_PLAYER_NAME_S",
+    }
+    local patterns = {}
+    for _, k in ipairs(keys) do
+        local fmt = _G[k]
+        if type(fmt) == "string" and fmt ~= "" then
+            local escaped = fmt:gsub("([%(%)%.%%%+%-%*%?%[%]%^%$])", "%%%1")
+            local pat = "^" .. escaped:gsub("%%%%s", "(.+)") .. "$"
+            patterns[#patterns + 1] = pat
+        end
+    end
+    return patterns
+end
+
+local autoFillErrorPatterns = nil
+
+local function ApplyAutoFillPartyRoles()
+    if type(IsInGroup) ~= "function" or not IsInGroup() then return end
+    if type(InCombatLockdown) == "function" and InCombatLockdown() then return end
+    if type(UnitSetRole) ~= "function" then return end
+
+    local myKey = SLFG.GetMyKey()
+    local myTargetRole = myKey and SLFG.autoFillAssignedRoles[myKey]
+    if myTargetRole then
+        local cur = type(UnitGroupRolesAssigned) == "function" and UnitGroupRolesAssigned("player")
+        if cur ~= myTargetRole then
+            pcall(UnitSetRole, "player", myTargetRole)
+        end
+    end
+
+    local isLeader = type(UnitIsGroupLeader) == "function" and UnitIsGroupLeader("player")
+    local isAssistant = type(UnitIsGroupAssistant) == "function" and UnitIsGroupAssistant("player")
+    if not isLeader and not isAssistant then return end
+
+    local inRaid = type(IsInRaid) == "function" and IsInRaid()
+    local numMembers = (type(GetNumGroupMembers) == "function" and GetNumGroupMembers()) or 0
+    local units = {}
+    if inRaid and numMembers > 0 then
+        for i = 1, numMembers do units[#units + 1] = "raid" .. i end
+    elseif numMembers > 1 then
+        for i = 1, numMembers - 1 do units[#units + 1] = "party" .. i end
+    end
+
+    for _, unit in ipairs(units) do
+        if type(UnitExists) == "function" and UnitExists(unit) then
+            local uName = type(UnitName) == "function" and UnitName(unit)
+            local key = uName and SLFG.CanonicalKey(uName)
+            local targetRole = key and SLFG.autoFillAssignedRoles[key]
+            if targetRole then
+                local cur = type(UnitGroupRolesAssigned) == "function" and UnitGroupRolesAssigned(unit)
+                if cur ~= targetRole then
+                    pcall(UnitSetRole, unit, targetRole)
+                end
+            end
+        end
+    end
+end
+
+function SLFG.StopAutoFill(silent)
+    local session = SLFG.autoFillSession
+    if not session.active then return end
+    session.active = false
+    session.myRole = nil
+    wipe(session.pending)
+    wipe(session.failed)
+    if session.ticker then
+        session.ticker:Cancel()
+        session.ticker = nil
+    end
+    if not silent and DEFAULT_CHAT_FRAME and DEFAULT_CHAT_FRAME.AddMessage then
+        DEFAULT_CHAT_FRAME:AddMessage("|cff00d1b2" .. SLFG.L.AUTOFILL_STOPPED .. "|r")
+    end
+    SLFG:Fire("AUTOFILL_STATE_CHANGED")
+end
+
+local function StepAutoFill(isInitialClick)
+    local L = SLFG.L
+    local session = SLFG.autoFillSession
+    if not session.active then return 0 end
+
+    local inGroup = type(IsInGroup) == "function" and IsInGroup()
+    if inGroup then
+        local isLeader = type(UnitIsGroupLeader) == "function" and UnitIsGroupLeader("player")
+        local isAssistant = type(UnitIsGroupAssistant) == "function" and UnitIsGroupAssistant("player")
+        if not isLeader and not isAssistant then
+            SLFG.StopAutoFill(true)
+            if UIErrorsFrame and UIErrorsFrame.AddMessage then
+                UIErrorsFrame:AddMessage(L.AUTOFILL_NOT_LEADER, 1, 0.2, 0.2)
+            end
+            return 0
+        end
+    end
+
+    local comp = SLFG.GetCurrentGroupComposition(session.myRole)
+    if comp.totalMembers >= 5 then
+        ApplyAutoFillPartyRoles()
+        SLFG.StopAutoFill(true)
+        if DEFAULT_CHAT_FRAME and DEFAULT_CHAT_FRAME.AddMessage then
+            DEFAULT_CHAT_FRAME:AddMessage("|cff00d1b2" .. L.AUTOFILL_COMPLETE .. "|r")
+        end
+        return 0
+    end
+
+    local now = Now()
+    for k, t in pairs(SLFG.autoFillInvited) do
+        if (now - (t or 0)) > AUTOFILL_INVITE_COOLDOWN then
+            SLFG.autoFillInvited[k] = nil
+        end
+    end
+
+    -- Reconcile pending invites: remove joined members and expire timed-out invites
+    for pKey, pInfo in pairs(session.pending) do
+        if comp.memberKeys[pKey] then
+            session.pending[pKey] = nil
+        elseif (now - (pInfo.invitedAt or 0)) >= AUTOFILL_PENDING_TIMEOUT then
+            session.pending[pKey] = nil
+            session.failed[pKey] = true
+        end
+    end
+
+    local effRoleCounts = {
+        TANK = comp.roleCounts.TANK,
+        HEALER = comp.roleCounts.HEALER,
+        DAMAGER = comp.roleCounts.DAMAGER,
+    }
+    local effClasses = {}
+    for cls in pairs(comp.classes) do effClasses[cls] = true end
+    local effKeys = {}
+    for k in pairs(comp.memberKeys) do effKeys[k] = true end
+    local pendingCount = 0
+    for pKey, pInfo in pairs(session.pending) do
+        pendingCount = pendingCount + 1
+        effKeys[pKey] = true
+        if pInfo.classFile then effClasses[pInfo.classFile] = true end
+        if pInfo.role and effRoleCounts[pInfo.role] ~= nil then
+            effRoleCounts[pInfo.role] = effRoleCounts[pInfo.role] + 1
+        end
+    end
+
+    local slotsRemaining = math.max(0, 5 - comp.totalMembers - pendingCount)
+    if slotsRemaining <= 0 then
+        SLFG:Fire("AUTOFILL_STATE_CHANGED")
+        return 0
+    end
+
+    local needCounts = {
+        TANK = math.max(0, 1 - effRoleCounts.TANK),
+        HEALER = math.max(0, 1 - effRoleCounts.HEALER),
+        DAMAGER = math.max(0, 3 - effRoleCounts.DAMAGER),
+    }
+
+    local pool = SLFG.searchState.recommendedPool
+    if type(pool) ~= "table" or #pool == 0 then
+        pool = SLFG.searchState.results or {}
+    end
+
+    local cdb = SLFG.GetCharDB()
+    local pf = cdb and cdb.playerSearchFilters
+    local minLvl = (pf and tonumber(pf.autoFillMinLevel)) or 0
+    local maxLvl = (pf and tonumber(pf.autoFillMaxLevel)) or 0
+
+    local candidates = {}
+    for _, e in ipairs(pool) do
+        local note = type(e.note) == "string" and e.note:match("^%s*(.-)%s*$") or ""
+        local levelOK = true
+        if minLvl > 0 or maxLvl > 0 then
+            if type(e.level) ~= "number" then
+                levelOK = false
+            elseif (minLvl > 0 and e.level < minLvl) or (maxLvl > 0 and e.level > maxLvl) then
+                levelOK = false
+            end
+        end
+        if e.listingMode == "SOLO"
+           and note == ""
+           and levelOK
+           and e.leaderKey
+           and not effKeys[e.leaderKey]
+           and not session.failed[e.leaderKey]
+           and not SLFG.autoFillInvited[e.leaderKey] then
+            candidates[#candidates + 1] = e
+        end
+    end
+
+    table.sort(candidates, function(a, b)
+        local ta = SLFG.GetProximityTier(a)
+        local tb = SLFG.GetProximityTier(b)
+        if ta ~= tb then return ta < tb end
+        local da = (type(a.distMeters) == "number") and a.distMeters or 999999
+        local db = (type(b.distMeters) == "number") and b.distMeters or 999999
+        if da ~= db then return da < db end
+        if a.isAddonUser ~= b.isAddonUser then return a.isAddonUser end
+        return (a.leaderName or "") < (b.leaderName or "")
+    end)
+
+    local picked = {}
+    local pickedRoleCounts = { TANK = 0, HEALER = 0, DAMAGER = 0 }
+
+    local function PickForRole(role, count, enforceUniqueClass)
+        local remaining = count - pickedRoleCounts[role]
+        for _ = 1, remaining do
+            if #picked >= slotsRemaining then return end
+            for _, e in ipairs(candidates) do
+                local classOK = (not enforceUniqueClass) or (not e.classFile) or (not effClasses[e.classFile])
+                if not effKeys[e.leaderKey]
+                   and classOK
+                   and CandidateFillsRole(e, role) then
+                    effKeys[e.leaderKey] = true
+                    if e.classFile then effClasses[e.classFile] = true end
+                    picked[#picked + 1] = { entry = e, role = role }
+                    pickedRoleCounts[role] = pickedRoleCounts[role] + 1
+                    break
+                end
+            end
+        end
+    end
+
+    -- Pass 1: Strict (unique classes, scarce roles first: Tank -> Healer -> DPS)
+    PickForRole("TANK", needCounts.TANK, true)
+    PickForRole("HEALER", needCounts.HEALER, true)
+    PickForRole("DAMAGER", needCounts.DAMAGER, true)
+
+    -- Pass 2: Fallback allowing duplicate classes if slots are still open
+    if #picked < slotsRemaining then
+        PickForRole("TANK", needCounts.TANK, false)
+        PickForRole("HEALER", needCounts.HEALER, false)
+        PickForRole("DAMAGER", needCounts.DAMAGER, false)
+    end
+
+    if #picked == 0 then
+        if isInitialClick and pendingCount == 0 then
+            if UIErrorsFrame and UIErrorsFrame.AddMessage then
+                UIErrorsFrame:AddMessage(L.AUTOFILL_NO_MATCH, 1, 0.82, 0)
+            end
+        end
+        SLFG:Fire("AUTOFILL_STATE_CHANGED")
+        return 0
+    end
+
+    for _, item in ipairs(picked) do
+        local e = item.entry
+        SLFG.InvitePlayer(e.whisperTarget or e.leaderName, e.leaderKey)
+        SLFG.autoFillInvited[e.leaderKey] = now
+        SLFG.autoFillAssignedRoles[e.leaderKey] = item.role
+        session.pending[e.leaderKey] = {
+            name = e.leaderName,
+            classFile = e.classFile,
+            role = item.role,
+            invitedAt = now,
+        }
+    end
+
+    local summaryParts = {}
+    if pickedRoleCounts.TANK > 0 then
+        summaryParts[#summaryParts + 1] = pickedRoleCounts.TANK .. "x " .. L.ROLE_TANK
+    end
+    if pickedRoleCounts.HEALER > 0 then
+        summaryParts[#summaryParts + 1] = pickedRoleCounts.HEALER .. "x " .. L.ROLE_HEALER
+    end
+    if pickedRoleCounts.DAMAGER > 0 then
+        summaryParts[#summaryParts + 1] = pickedRoleCounts.DAMAGER .. "x " .. L.ROLE_DAMAGER
+    end
+    local msg = string.format(L.AUTOFILL_INVITED, #picked, table.concat(summaryParts, ", "))
+    if DEFAULT_CHAT_FRAME and DEFAULT_CHAT_FRAME.AddMessage then
+        DEFAULT_CHAT_FRAME:AddMessage("|cff00d1b2" .. msg .. "|r")
+    end
+    SLFG:Fire("SEARCH_RESULTS_UPDATED")
+    SLFG:Fire("AUTOFILL_STATE_CHANGED")
+    return #picked
+end
+
+function SLFG.AutoFillGroup(myRole)
+    local L = SLFG.L
+    local inGroup = type(IsInGroup) == "function" and IsInGroup()
+    if inGroup then
+        local isLeader = type(UnitIsGroupLeader) == "function" and UnitIsGroupLeader("player")
+        local isAssistant = type(UnitIsGroupAssistant) == "function" and UnitIsGroupAssistant("player")
+        if not isLeader and not isAssistant then
+            if UIErrorsFrame and UIErrorsFrame.AddMessage then
+                UIErrorsFrame:AddMessage(L.AUTOFILL_NOT_LEADER, 1, 0.2, 0.2)
+            end
+            return 0
+        end
+    end
+
+    local comp = SLFG.GetCurrentGroupComposition(myRole)
+    if comp.slotsRemaining <= 0 then
+        if UIErrorsFrame and UIErrorsFrame.AddMessage then
+            UIErrorsFrame:AddMessage(L.AUTOFILL_GROUP_FULL, 1, 0.82, 0)
+        end
+        return 0
+    end
+
+    local myKey = SLFG.GetMyKey()
+    if myKey and (myRole == "TANK" or myRole == "HEALER" or myRole == "DAMAGER") then
+        SLFG.autoFillAssignedRoles[myKey] = myRole
+    end
+    ApplyAutoFillPartyRoles()
+
+    local session = SLFG.autoFillSession
+    if session.ticker then
+        session.ticker:Cancel()
+        session.ticker = nil
+    end
+    session.active = true
+    session.myRole = myRole
+    wipe(session.pending)
+    wipe(session.failed)
+
+    session.ticker = C_Timer.NewTicker(3, function()
+        if not session.active then return end
+        StepAutoFill(false)
+    end)
+
+    SLFG:Fire("AUTOFILL_STATE_CHANGED")
+    return StepAutoFill(true)
+end
+
 local function MatchesFilters(entry, mode, f)
     if not f then return true end
 
@@ -968,6 +1483,7 @@ local function RebuildFilteredResultsNow(generation)
                                         isAddonUser = (addonUser ~= nil),
                                         distMeters = distMeters,
                                         distStatus = distStatus,
+                                        inDungeonZone = SLFG.IsInActivityZone(areaName, matchedActs),
                                         areaName = areaName or "",
                                         bossesDefeated = bosses,
                                     }
@@ -1042,7 +1558,34 @@ local function RebuildFilteredResultsNow(generation)
         end
     end
 
+    local recommendedPool = (mode == "PLAYER") and filtered or {}
+    local activeRecommendedTier = nil
+    if mode == "PLAYER" and filters and filters.recommendedOnly then
+        local comp = SLFG.GetCurrentGroupComposition()
+        local byTier = { {}, {}, {}, {}, {} }
+        for _, e in ipairs(filtered) do
+            if comp.slotsRemaining > 0
+               and not comp.memberKeys[e.leaderKey]
+               and (not e.classFile or not comp.classes[e.classFile])
+               and CandidateFillsAnyNeededRole(e, comp.neededRoles) then
+                local tier = SLFG.GetProximityTier(e)
+                byTier[tier][#byTier[tier] + 1] = e
+            end
+        end
+        filtered = {}
+        for tier = 1, 5 do
+            if #byTier[tier] > 0 then
+                filtered = byTier[tier]
+                activeRecommendedTier = tier
+                break
+            end
+        end
+    end
+
     local sortBy = (filters and filters.sortBy) or "distance"
+    if mode == "PLAYER" and filters and filters.recommendedOnly then
+        sortBy = "distance"
+    end
     table.sort(filtered, function(a, b)
         if sortBy == "members" then
             if a.numMembers ~= b.numMembers then return a.numMembers > b.numMembers end
@@ -1058,6 +1601,8 @@ local function RebuildFilteredResultsNow(generation)
 
     if generation ~= SLFG.searchState.rebuildGeneration then return end
     SLFG.searchState.results = filtered
+    SLFG.searchState.recommendedPool = recommendedPool
+    SLFG.searchState.recommendedTier = activeRecommendedTier
     SLFG.searchState.loading = false
     SLFG:Fire("SEARCH_RESULTS_UPDATED")
 end
@@ -1137,6 +1682,54 @@ end
 
 SLFG:RegisterWoWEvent("LFG_LIST_ACTIVE_ENTRY_UPDATE", function()
     SyncBlizzardActiveEntry(false)
+end)
+
+local function OnPartyCompositionChanged()
+    ApplyAutoFillPartyRoles()
+    if SLFG.autoFillSession and SLFG.autoFillSession.active then
+        StepAutoFill(false)
+    end
+    if SLFG.searchState.lastSearchMode == "PLAYER" then
+        local cdb = SLFG.GetCharDB()
+        if cdb and cdb.playerSearchFilters and cdb.playerSearchFilters.recommendedOnly then
+            ScheduleMeshRebuild(0.25)
+        end
+    end
+end
+
+SLFG:RegisterWoWEvent("GROUP_ROSTER_UPDATE", OnPartyCompositionChanged)
+SLFG:RegisterWoWEvent("PLAYER_ROLES_ASSIGNED", OnPartyCompositionChanged)
+
+SLFG:RegisterWoWEvent("CHAT_MSG_SYSTEM", function(_, msg)
+    local session = SLFG.autoFillSession
+    if not session or not session.active then return end
+    if not SLFG.IsAccessible(msg) or type(msg) ~= "string" then return end
+    if not autoFillErrorPatterns then
+        autoFillErrorPatterns = BuildSystemErrorPatterns()
+    end
+    for _, pat in ipairs(autoFillErrorPatterns) do
+        local failedName = msg:match(pat)
+        if failedName and failedName ~= "" then
+            local key = SLFG.CanonicalKey(failedName)
+            if key and session.pending[key] then
+                session.pending[key] = nil
+                session.failed[key] = true
+                StepAutoFill(false)
+            end
+            return
+        end
+    end
+end)
+
+SLFG:On("SEARCH_RESULTS_UPDATED", function()
+    if SLFG.autoFillSession and SLFG.autoFillSession.active
+       and SLFG.searchState.lastSearchMode == "PLAYER" then
+        C_Timer.After(0.1, function()
+            if SLFG.autoFillSession and SLFG.autoFillSession.active then
+                StepAutoFill(false)
+            end
+        end)
+    end
 end)
 
 SLFG:On("MESH_READY", function()

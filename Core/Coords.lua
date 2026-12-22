@@ -201,6 +201,41 @@ local function GetZoneByNameMap()
 end
 
 local instanceNameCache = {}
+local mapNameCache = {}
+
+local function GetCachedMapName(uiMapID)
+    if type(uiMapID) ~= "number" or uiMapID <= 0 then return nil end
+    local cached = mapNameCache[uiMapID]
+    if cached ~= nil then return cached or nil end
+    local name = false
+    if type(C_Map) == "table" and type(C_Map.GetMapInfo) == "function" then
+        local ok, info = pcall(C_Map.GetMapInfo, uiMapID)
+        if ok and type(info) == "table" then
+            name = SLFG.ReadableStr(info.name) or false
+        end
+    end
+    mapNameCache[uiMapID] = name
+    return name or nil
+end
+
+function SLFG.IsInActivityZone(areaName, activityIDs)
+    areaName = SLFG.ReadableStr(areaName)
+    if not areaName or areaName == "" or type(activityIDs) ~= "table" or #activityIDs == 0 then
+        return false
+    end
+    for _, actID in ipairs(activityIDs) do
+        local act = SLFG.ACTIVITIES[actID]
+        if act and act.entrances then
+            for _, ent in ipairs(act.entrances) do
+                local zoneName = GetCachedMapName(ent.uiMapID)
+                if zoneName and zoneName == areaName then
+                    return true
+                end
+            end
+        end
+    end
+    return false
+end
 
 function SLFG.EstimateZoneDistanceToActivities(areaName, activityIDs)
     areaName = SLFG.ReadableStr(areaName)

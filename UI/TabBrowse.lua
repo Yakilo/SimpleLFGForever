@@ -338,6 +338,28 @@ function SLFG.BuildBrowseTab(parent, mode)
     distBtn:SetPoint("TOPLEFT", langBtn, "TOPRIGHT", 6, 0)
     panel.distBtn = distBtn
 
+    local recommendedCB
+    if mode == "PLAYER" then
+        recommendedCB = UI.CreateCheckbox(toolbar, L.FILTER_RECOMMENDED, function(v)
+            filters.recommendedOnly = v
+            SLFG.RebuildFilteredResults()
+        end)
+        recommendedCB:SetPoint("LEFT", distBtn, "RIGHT", 10, 0)
+        recommendedCB:SetChecked(filters.recommendedOnly == true)
+        local recLabelW = (recommendedCB.label and recommendedCB.label:GetStringWidth()) or 70
+        recommendedCB:SetHitRectInsets(0, -math.max(70, math.ceil(recLabelW) + 6), 0, 0)
+        recommendedCB:SetScript("OnEnter", function(self)
+            GameTooltip:SetOwner(self, "ANCHOR_TOP")
+            GameTooltip:SetText(L.FILTER_RECOMMENDED, 1, 0.82, 0)
+            GameTooltip:AddLine(L.FILTER_RECOMMENDED_TIP, 1, 1, 1, true)
+            GameTooltip:AddLine(L.FILTER_RECOMMENDED_TIP_ROLES, 0.85, 0.92, 0.95, true)
+            GameTooltip:AddLine(L.FILTER_RECOMMENDED_TIP_CLASSES, 0.85, 0.92, 0.95, true)
+            GameTooltip:AddLine(L.FILTER_RECOMMENDED_TIP_DIST, 0.85, 0.92, 0.95, true)
+            GameTooltip:Show()
+        end)
+        recommendedCB:SetScript("OnLeave", GameTooltip_Hide)
+    end
+
     -- Right-anchored Search & Filter Buttons (never clip!)
     local searchBtn = UI.CreateWoWButton(toolbar, L.BTN_SEARCH, 90, 24)
     searchBtn:SetPoint("TOPRIGHT", toolbar, "TOPRIGHT", 0, -40)
@@ -499,12 +521,18 @@ function SLFG.BuildBrowseTab(parent, mode)
         filters.playstyles = {}
         filters.addonOnly = false
         filters.noBossesDefeated = false
+        filters.recommendedOnly = false
+        filters.autoFillMinLevel = 0
+        filters.autoFillMaxLevel = 0
         filters.searchText = ""
         tBtn:SetFilterState(false); hBtn:SetFilterState(false); dBtn:SetFilterState(false)
         addonOnlyCB:SetChecked(false)
         if noBossesCB then noBossesCB:SetChecked(false) end
+        if recommendedCB then recommendedCB:SetChecked(false) end
         for _, cb in ipairs(classBtns) do cb:SetFilterState(false) end
         searchBox:SetText(""); minLvl:SetText(""); maxLvl:SetText("")
+        if panel.autoFillMinLvl then panel.autoFillMinLvl:SetText("") end
+        if panel.autoFillMaxLvl then panel.autoFillMaxLvl:SetText("") end
         UpdateActText()
         UpdatePlaystyleText()
         distBtn:OverrideText(L.DISTANCE_ALL)
@@ -645,6 +673,110 @@ function SLFG.BuildBrowseTab(parent, mode)
 
         applyNoteBox = UI.CreateEditBox(bottomBar, 260, 20, L.APPLY_NOTE_PLACEHOLDER)
         applyNoteBox:SetPoint("LEFT", myD, "RIGHT", 10, 0)
+    else
+        local autoFillBtn = UI.CreateWoWButton(bottomBar, L.BTN_AUTOFILL_GROUP, 155, 22)
+        autoFillBtn:SetPoint("LEFT", 4, 0)
+        local function UpdateAutoFillButton()
+            local session = SLFG.autoFillSession
+            if session and session.active then
+                local comp = SLFG.GetCurrentGroupComposition(session.myRole)
+                autoFillBtn:SetText(string.format(L.BTN_AUTOFILL_STOP, comp.totalMembers))
+            else
+                autoFillBtn:SetText(L.BTN_AUTOFILL_GROUP)
+            end
+        end
+        autoFillBtn:SetScript("OnClick", function(self)
+            if SLFG.autoFillSession and SLFG.autoFillSession.active then
+                SLFG.StopAutoFill()
+                return
+            end
+            if not HasActivitySelection() then
+                if UIErrorsFrame and UIErrorsFrame.AddMessage then
+                    UIErrorsFrame:AddMessage(L.SELECT_ACTIVITY_REQUIRED, 1, 0.82, 0)
+                end
+                return
+            end
+            if MenuUtil and MenuUtil.CreateContextMenu then
+                MenuUtil.CreateContextMenu(self, function(_, root)
+                    root:CreateTitle(L.AUTOFILL_CHOOSE_ROLE)
+                    local roleChoices = {
+                        { role = "TANK",    label = L.ROLE_TANK },
+                        { role = "HEALER",  label = L.ROLE_HEALER },
+                        { role = "DAMAGER", label = L.ROLE_DAMAGER },
+                    }
+                    for _, rc in ipairs(roleChoices) do
+                        local atlas = UI.ROLE_MICRO_ATLAS[rc.role]
+                        local prefix = (atlas and "|A:" .. atlas .. ":14:14|a ") or ""
+                        root:CreateButton(prefix .. rc.label, function()
+                            SLFG.AutoFillGroup(rc.role)
+                        end)
+                    end
+                end)
+            else
+                SLFG.AutoFillGroup()
+            end
+        end)
+        SLFG:On("AUTOFILL_STATE_CHANGED", UpdateAutoFillButton)
+        UpdateAutoFillButton()
+        autoFillBtn:SetScript("OnEnter", function(self)
+            GameTooltip:SetOwner(self, "ANCHOR_TOP")
+            GameTooltip:SetText(L.BTN_AUTOFILL_GROUP, 1, 0.82, 0)
+            GameTooltip:AddLine(L.BTN_AUTOFILL_GROUP_TIP, 1, 1, 1, true)
+            GameTooltip:AddLine(L.BTN_AUTOFILL_GROUP_TIP_ROLES, 0.85, 0.92, 0.95, true)
+            GameTooltip:AddLine(L.BTN_AUTOFILL_GROUP_TIP_CLASSES, 0.85, 0.92, 0.95, true)
+            GameTooltip:AddLine(L.BTN_AUTOFILL_GROUP_TIP_DIST, 0.85, 0.92, 0.95, true)
+            GameTooltip:AddLine(L.BTN_AUTOFILL_GROUP_TIP_NONOTE, 0.85, 0.92, 0.95, true)
+            GameTooltip:AddLine(L.BTN_AUTOFILL_GROUP_TIP_RETRY, 0.85, 0.92, 0.95, true)
+            GameTooltip:Show()
+        end)
+        autoFillBtn:SetScript("OnLeave", GameTooltip_Hide)
+        panel.autoFillBtn = autoFillBtn
+
+        local afLvlLbl = bottomBar:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+        afLvlLbl:SetPoint("LEFT", autoFillBtn, "RIGHT", 8, 0)
+        afLvlLbl:SetText(L.AUTOFILL_LEVEL_LABEL)
+
+        local afMinLvl = UI.CreateEditBox(bottomBar, 38, 20, L.LEVEL_MIN_SHORT, true)
+        afMinLvl:SetPoint("LEFT", afLvlLbl, "RIGHT", 6, 0)
+        afMinLvl:SetMaxLetters(2)
+        if (filters.autoFillMinLevel or 0) > 0 then
+            afMinLvl:SetText(tostring(filters.autoFillMinLevel))
+        end
+        afMinLvl:SetScript("OnTextChanged", function(self)
+            filters.autoFillMinLevel = tonumber(self:GetText()) or 0
+            if self._placeholder then self._placeholder:SetShown(self:GetText() == "") end
+        end)
+        afMinLvl:SetScript("OnEnter", function(self)
+            GameTooltip:SetOwner(self, "ANCHOR_TOP")
+            GameTooltip:SetText(L.AUTOFILL_LEVEL_TIP_TITLE, 1, 0.82, 0)
+            GameTooltip:AddLine(L.AUTOFILL_LEVEL_TIP, 0.9, 0.9, 0.9, true)
+            GameTooltip:Show()
+        end)
+        afMinLvl:SetScript("OnLeave", GameTooltip_Hide)
+        panel.autoFillMinLvl = afMinLvl
+
+        local afDash = bottomBar:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+        afDash:SetPoint("LEFT", afMinLvl, "RIGHT", 4, 0)
+        afDash:SetText("-")
+
+        local afMaxLvl = UI.CreateEditBox(bottomBar, 38, 20, L.LEVEL_MAX_SHORT, true)
+        afMaxLvl:SetPoint("LEFT", afDash, "RIGHT", 6, 0)
+        afMaxLvl:SetMaxLetters(2)
+        if (filters.autoFillMaxLevel or 0) > 0 then
+            afMaxLvl:SetText(tostring(filters.autoFillMaxLevel))
+        end
+        afMaxLvl:SetScript("OnTextChanged", function(self)
+            filters.autoFillMaxLevel = tonumber(self:GetText()) or 0
+            if self._placeholder then self._placeholder:SetShown(self:GetText() == "") end
+        end)
+        afMaxLvl:SetScript("OnEnter", function(self)
+            GameTooltip:SetOwner(self, "ANCHOR_TOP")
+            GameTooltip:SetText(L.AUTOFILL_LEVEL_TIP_TITLE, 1, 0.82, 0)
+            GameTooltip:AddLine(L.AUTOFILL_LEVEL_TIP, 0.9, 0.9, 0.9, true)
+            GameTooltip:Show()
+        end)
+        afMaxLvl:SetScript("OnLeave", GameTooltip_Hide)
+        panel.autoFillMaxLvl = afMaxLvl
     end
 
     local countText = bottomBar:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
@@ -1330,7 +1462,21 @@ function SLFG.BuildBrowseTab(parent, mode)
         end
 
         local results = SLFG.searchState.results or {}
-        countText:SetText(string.format(L.RESULTS_COUNT, #results))
+        local countStr = string.format(L.RESULTS_COUNT, #results)
+        if mode == "PLAYER" and filters.recommendedOnly and SLFG.searchState.recommendedTier then
+            local tierLabels = {
+                [1] = L.REC_TIER_ZONE,
+                [2] = L.REC_TIER_NEARBY,
+                [3] = L.REC_TIER_REGION,
+                [4] = L.REC_TIER_CONTINENT,
+                [5] = L.REC_TIER_ANY,
+            }
+            local tierLabel = tierLabels[SLFG.searchState.recommendedTier]
+            if tierLabel then
+                countStr = countStr .. "  |cff00d1b2(" .. tierLabel .. ")|r"
+            end
+        end
+        countText:SetText(countStr)
         if #results == 0 then
             HideRows()
             if SLFG.searchState.lockdown then
