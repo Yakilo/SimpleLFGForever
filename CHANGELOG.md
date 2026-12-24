@@ -1,3 +1,12 @@
+# Simple LFG Forever v1.2.0
+
+- **Interactive Fill Group (5) Suggestion Window**:
+  - Replaced automatic blind inviting with a movable **Fill Group (5) – Suggestions** window opened after choosing your role (`Tank` / `Healer` / `DPS`).
+  - Displays up to 4 recommended players with role icon, class icon, level, distance/proximity tier, and **Invite** / **Decline** buttons per player (plus **Invite All** and **Refresh**).
+  - Clicking **Decline** (or when an invited player declines) immediately rotates in the next best alternative; accepted players still have their assigned roles set automatically via `UnitSetRole`.
+- **Presence Whisper & Realm Suffix Fix**:
+  - Fixed `"No player named '<Name> Forever' is currently playing"` chat spam by sending direct presence (`I`) and `ACK` addon whispers to the exact raw `CHAT_MSG_ADDON` sender, stripping `-Forever` realm suffixes cleanly in `SLFG.SplitRealm`, and suppressing transient offline notices from background presence handshakes.
+
 # Simple LFG Forever v1.1.0
 
 - **My Listing fixes & layout**:

@@ -4,7 +4,7 @@ SLFG.TITLE = SLFG.L.ADDON_TITLE
 SLFG.ICON_ATLAS = "friends-icon-tab-quickJoin"
 SLFG.ICON_TEXTURE = "Interface\\AddOns\\SimpleLFGForever\\Textures\\icon.png"
 SLFG.ICON_ROUND_TEXTURE = "Interface\\AddOns\\SimpleLFGForever\\Textures\\icon_round.png"
-SLFG.VERSION = "1.0.0"
+SLFG.VERSION = "1.2.0"
 
 -------------------------------------------------------------------------------
 -- Secret-Value & Lockdown Safety (WoW Forever 1.60.1)
@@ -70,13 +70,15 @@ end
 local realmSuffixes
 
 local function BuildRealmSuffixes()
-    realmSuffixes = {}
+    local suffixes = { forever = true }
+    local gotRealm = false
     local function add(r)
         r = SLFG.ReadableStr(r)
         if r then
             r = r:gsub("[%s%-]", ""):lower()
             if #r > 2 then
-                realmSuffixes[r] = true
+                suffixes[r] = true
+                gotRealm = true
             end
         end
     end
@@ -86,6 +88,10 @@ local function BuildRealmSuffixes()
     if type(GetNormalizedRealmName) == "function" then
         add(GetNormalizedRealmName())
     end
+    if gotRealm then
+        realmSuffixes = suffixes
+    end
+    return suffixes
 end
 
 function SLFG.SplitRealm(name)
@@ -93,12 +99,12 @@ function SLFG.SplitRealm(name)
     if not name then return nil end
     local base, rest = name:match("^([^%-]+)%-(.+)$")
     if base and rest then
-        if rest:find("Realm%d") then
+        if base:find("%s") or rest:find("Realm%d") then
             return base
         end
-        if not realmSuffixes then BuildRealmSuffixes() end
+        local suffixes = realmSuffixes or BuildRealmSuffixes()
         local restKey = rest:gsub("[%s%-]", ""):lower()
-        if realmSuffixes[restKey] then
+        if suffixes[restKey] then
             return base
         end
         -- On WoW Forever, "First-Last" is a character's first and last name
@@ -110,12 +116,12 @@ end
 function SLFG.CanonicalKey(name)
     local clean = SLFG.SplitRealm(name)
     if not clean then return nil end
-    if not realmSuffixes then BuildRealmSuffixes() end
+    local suffixes = realmSuffixes or BuildRealmSuffixes()
     local key = clean:gsub("[%s%-]", ""):lower()
     local changed = true
     while changed do
         changed = false
-        for suf in pairs(realmSuffixes) do
+        for suf in pairs(suffixes) do
             if #key > #suf and key:sub(-#suf) == suf then
                 key = key:sub(1, #key - #suf)
                 changed = true

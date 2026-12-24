@@ -274,6 +274,7 @@ SLFG:On("COMM_PACKET", function(msgType, p, channel, sender)
         u.key = key
         u.name = name
         u.whisperTarget = SLFG.WhisperTarget(sender)
+        u.addonWhisperTarget = sender
         u.classFile = p[3] ~= "" and p[3] or u.classFile
         u.level = tonumber(p[4]) or u.level or 60
         u.spec = p[5] or u.spec or ""
@@ -315,9 +316,9 @@ SLFG:On("COMM_PACKET", function(msgType, p, channel, sender)
             SLFG.applicants[key].pos = u.pos
             SLFG:Fire("APPLICANTS_CHANGED")
         end
-        if msgType == "P" and u.whisperTarget and (not u.welcomedAt or (u.seenAt - u.welcomedAt) >= 45) then
+        if msgType == "P" and sender and (not u.welcomedAt or (u.seenAt - u.welcomedAt) >= 45) then
             u.welcomedAt = u.seenAt
-            SendDirectPresence(u.whisperTarget)
+            SendDirectPresence(sender)
         end
         if active or prevActive then
             ScheduleMeshRebuild(1.0)
@@ -365,7 +366,7 @@ SLFG:On("COMM_PACKET", function(msgType, p, channel, sender)
             appliedAt = Now(),
         }
         SLFG.applicants[key] = app
-        SLFG.SendPacket("ACK", { SLFG.GetMyFullName() }, "WHISPER", SLFG.WhisperTarget(sender))
+        SLFG.SendPacket("ACK", { SLFG.GetMyFullName() }, "WHISPER", sender)
         SLFG:Fire("APPLICANTS_CHANGED")
         SLFG:Fire("NEW_APPLICANT_NOTIFY", app)
 
@@ -779,6 +780,146 @@ end
 local AUTOFILL_INVITE_COOLDOWN = 60
 local AUTOFILL_PENDING_TIMEOUT = 15
 
+function SLFG.BuildAutoFillSuggestions(myRole, excludedKeys, pendingMap)
+    local comp = SLFG.GetCurrentGroupComposition(myRole)
+    local effRoleCounts = {
+        TANK = comp.roleCounts.TANK,
+        HEALER = comp.roleCounts.HEALER,
+        DAMAGER = comp.roleCounts.DAMAGER,
+    }
+    local effClasses = {}
+    for cls in pairs(comp.classes) do effClasses[cls] = true end
+    local effKeys = {}
+    for k in pairs(comp.memberKeys) do effKeys[k] = true end
+    if type(excludedKeys) == "table" then
+        for k, v in pairs(excludedKeys) do
+            if v then effKeys[k] = true end
+        end
+    end
+
+    local pendingCount = 0
+    if type(pendingMap) == "table" then
+        for pKey, pInfo in pairs(pendingMap) do
+            if not comp.memberKeys[pKey] then
+                pendingCount = pendingCount + 1
+                effKeys[pKey] = true
+                if pInfo.classFile then effClasses[pInfo.classFile] = true end
+                if pInfo.role and effRoleCounts[pInfo.role] ~= nil then
+                    effRoleCounts[pInfo.role] = effRoleCounts[pInfo.role] + 1
+                end
+            end
+        end
+    end
+
+    local slotsRemaining = math.max(0, 5 - comp.totalMembers - pendingCount)
+    local needCounts = {
+        TANK = math.max(0, 1 - effRoleCounts.TANK),
+        HEALER = math.max(0, 1 - effRoleCounts.HEALER),
+        DAMAGER = math.max(0, 3 - effRoleCounts.DAMAGER),
+    }
+
+    local pool = SLFG.searchState.recommendedPool
+    if type(pool) ~= "table" or #pool == 0 then
+        pool = SLFG.searchState.results or {}
+    end
+
+    local cdb = SLFG.GetCharDB()
+    local pf = cdb and cdb.playerSearchFilters
+    local minLvl = (pf and tonumber(pf.autoFillMinLevel)) or 0
+    local maxLvl = (pf and tonumber(pf.autoFillMaxLevel)) or 0
+
+    local skippedNote, skippedLevel, skippedInGroup = 0, 0, 0
+    local candidates = {}
+    for _, e in ipairs(pool) do
+        if e.listingMode == "SOLO" and e.leaderKey then
+            local note = type(e.note) == "string" and e.note:match("^%s*(.-)%s*$") or ""
+            if comp.memberKeys[e.leaderKey] then
+                skippedInGroup = skippedInGroup + 1
+            elseif effKeys[e.leaderKey] then
+                -- already excluded or pending
+            elseif note ~= "" then
+                skippedNote = skippedNote + 1
+            else
+                local levelOK = true
+                if minLvl > 0 or maxLvl > 0 then
+                    if type(e.level) ~= "number"
+                       or (minLvl > 0 and e.level < minLvl)
+                       or (maxLvl > 0 and e.level > maxLvl) then
+                        levelOK = false
+                    end
+                end
+                if not levelOK then
+                    skippedLevel = skippedLevel + 1
+                else
+                    candidates[#candidates + 1] = e
+                end
+            end
+        end
+    end
+
+    table.sort(candidates, function(a, b)
+        local ta = SLFG.GetProximityTier(a)
+        local tb = SLFG.GetProximityTier(b)
+        if ta ~= tb then return ta < tb end
+        local da = (type(a.distMeters) == "number") and a.distMeters or 999999
+        local db = (type(b.distMeters) == "number") and b.distMeters or 999999
+        if da ~= db then return da < db end
+        if a.isAddonUser ~= b.isAddonUser then return a.isAddonUser end
+        return (a.leaderName or "") < (b.leaderName or "")
+    end)
+
+    local picked = {}
+    local pickedRoleCounts = { TANK = 0, HEALER = 0, DAMAGER = 0 }
+
+    local function PickForRole(role, count, enforceUniqueClass)
+        local remaining = count - pickedRoleCounts[role]
+        for _ = 1, remaining do
+            if #picked >= slotsRemaining then return end
+            for _, e in ipairs(candidates) do
+                local classOK = (not enforceUniqueClass) or (not e.classFile) or (not effClasses[e.classFile])
+                if not effKeys[e.leaderKey]
+                   and classOK
+                   and CandidateFillsRole(e, role) then
+                    effKeys[e.leaderKey] = true
+                    if e.classFile then effClasses[e.classFile] = true end
+                    picked[#picked + 1] = {
+                        entry = e,
+                        role = role,
+                        tier = SLFG.GetProximityTier(e),
+                        fallback = not enforceUniqueClass,
+                    }
+                    pickedRoleCounts[role] = pickedRoleCounts[role] + 1
+                    break
+                end
+            end
+        end
+    end
+
+    if slotsRemaining > 0 then
+        PickForRole("TANK", needCounts.TANK, true)
+        PickForRole("HEALER", needCounts.HEALER, true)
+        PickForRole("DAMAGER", needCounts.DAMAGER, true)
+
+        if #picked < slotsRemaining then
+            PickForRole("TANK", needCounts.TANK, false)
+            PickForRole("HEALER", needCounts.HEALER, false)
+            PickForRole("DAMAGER", needCounts.DAMAGER, false)
+        end
+    end
+
+    return {
+        comp = comp,
+        needCounts = needCounts,
+        slotsRemaining = slotsRemaining,
+        suggestions = picked,
+        poolCount = #pool,
+        eligibleCount = #candidates,
+        skippedNote = skippedNote,
+        skippedLevel = skippedLevel,
+        skippedInGroup = skippedInGroup,
+    }
+end
+
 local function BuildSystemErrorPatterns()
     local keys = {
         "ERR_DECLINE_GROUP_S",
@@ -1054,6 +1195,32 @@ local function StepAutoFill(isInitialClick)
     SLFG:Fire("SEARCH_RESULTS_UPDATED")
     SLFG:Fire("AUTOFILL_STATE_CHANGED")
     return #picked
+end
+
+function SLFG.InviteAutoFillSuggestion(entry, role, myRole)
+    if not entry or not entry.leaderKey then return false end
+    local inGroup = type(IsInGroup) == "function" and IsInGroup()
+    if inGroup then
+        local isLeader = type(UnitIsGroupLeader) == "function" and UnitIsGroupLeader("player")
+        local isAssistant = type(UnitIsGroupAssistant) == "function" and UnitIsGroupAssistant("player")
+        if not isLeader and not isAssistant then
+            if UIErrorsFrame and UIErrorsFrame.AddMessage then
+                UIErrorsFrame:AddMessage(SLFG.L.AUTOFILL_NOT_LEADER, 1, 0.2, 0.2)
+            end
+            return false
+        end
+    end
+    local myKey = SLFG.GetMyKey()
+    if myKey and (myRole == "TANK" or myRole == "HEALER" or myRole == "DAMAGER") then
+        SLFG.autoFillAssignedRoles[myKey] = myRole
+    end
+    if role == "TANK" or role == "HEALER" or role == "DAMAGER" then
+        SLFG.autoFillAssignedRoles[entry.leaderKey] = role
+    end
+    ApplyAutoFillPartyRoles()
+    SLFG.InvitePlayer(entry.whisperTarget or entry.leaderName, entry.leaderKey)
+    SLFG.autoFillInvited[entry.leaderKey] = Now()
+    return true
 end
 
 function SLFG.AutoFillGroup(myRole)
@@ -1689,6 +1856,7 @@ local function OnPartyCompositionChanged()
     if SLFG.autoFillSession and SLFG.autoFillSession.active then
         StepAutoFill(false)
     end
+    SLFG:Fire("AUTOFILL_ROSTER_CHANGED")
     if SLFG.searchState.lastSearchMode == "PLAYER" then
         local cdb = SLFG.GetCharDB()
         if cdb and cdb.playerSearchFilters and cdb.playerSearchFilters.recommendedOnly then
@@ -1701,8 +1869,6 @@ SLFG:RegisterWoWEvent("GROUP_ROSTER_UPDATE", OnPartyCompositionChanged)
 SLFG:RegisterWoWEvent("PLAYER_ROLES_ASSIGNED", OnPartyCompositionChanged)
 
 SLFG:RegisterWoWEvent("CHAT_MSG_SYSTEM", function(_, msg)
-    local session = SLFG.autoFillSession
-    if not session or not session.active then return end
     if not SLFG.IsAccessible(msg) or type(msg) ~= "string" then return end
     if not autoFillErrorPatterns then
         autoFillErrorPatterns = BuildSystemErrorPatterns()
@@ -1711,10 +1877,14 @@ SLFG:RegisterWoWEvent("CHAT_MSG_SYSTEM", function(_, msg)
         local failedName = msg:match(pat)
         if failedName and failedName ~= "" then
             local key = SLFG.CanonicalKey(failedName)
-            if key and session.pending[key] then
-                session.pending[key] = nil
-                session.failed[key] = true
-                StepAutoFill(false)
+            if key then
+                local session = SLFG.autoFillSession
+                if session and session.active and session.pending[key] then
+                    session.pending[key] = nil
+                    session.failed[key] = true
+                    StepAutoFill(false)
+                end
+                SLFG:Fire("AUTOFILL_SUGGESTION_FAILED", key)
             end
             return
         end

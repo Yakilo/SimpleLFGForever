@@ -23,6 +23,7 @@ local lastChannelSendAt = -999
 local lastSendErr = nil
 local CHANNEL_MIN_GAP = 1.6
 local watchdogStarted = false
+local silentWhisperUntil = {} -- [canonicalKey] = GetTime() + 5
 
 local function Now()
     return (type(GetTime) == "function" and GetTime()) or 0
@@ -149,6 +150,12 @@ local function FlushQueue()
         end
 
         if target ~= false then
+            if item.dist == "WHISPER" and item.kind == "I" and type(target) == "string" then
+                local tKey = SLFG.CanonicalKey(target)
+                if tKey then
+                    silentWhisperUntil[tKey] = Now() + 5
+                end
+            end
             local ok, res = pcall(C_ChatInfo.SendAddonMessage, PREFIX, item.msg, item.dist, target)
             local r = ok and SLFG.Readable(res, 0) or -1
             if item.dist == "CHANNEL" then
@@ -256,6 +263,34 @@ if type(addNoticeFilter) == "function" then
         local s = SLFG.ReadableStr(chanBase) or SLFG.ReadableStr(chanString)
         if s and s:lower():find("slfgfnet", 1, true) then
             return true
+        end
+        return false
+    end)
+
+    local notFoundPattern = nil
+    addNoticeFilter("CHAT_MSG_SYSTEM", function(_, _, msg)
+        if not next(silentWhisperUntil) then return false end
+        msg = SLFG.ReadableStr(msg)
+        if not msg then return false end
+        if notFoundPattern == nil then
+            local fmt = _G.ERR_CHAT_PLAYER_NOT_FOUND_S
+            if type(fmt) == "string" and fmt ~= "" then
+                local escaped = fmt:gsub("([%(%)%.%%%+%-%*%?%[%]%^%$])", "%%%1")
+                notFoundPattern = "^" .. escaped:gsub("%%%%s", "(.+)") .. "$"
+            else
+                notFoundPattern = false
+            end
+        end
+        if not notFoundPattern then return false end
+        local missingName = msg:match(notFoundPattern)
+        if not missingName then return false end
+        local key = SLFG.CanonicalKey(missingName)
+        local exp = key and silentWhisperUntil[key]
+        if exp then
+            if Now() <= exp then
+                return true
+            end
+            silentWhisperUntil[key] = nil
         end
         return false
     end)
