@@ -14,7 +14,7 @@
 ## Category: Group Finder
 ## IconTexture: Interface\AddOns\SimpleLFGForever\Textures\icon.png
 ## Author: Simple LFG Forever
-## Version: 1.1.0
+## Version: 1.2.0
 ## X-Curse-Project-ID: 1883982
 ## SavedVariables: SimpleLFGForeverDB
 ## SavedVariablesPerCharacter: SimpleLFGForeverCharDB

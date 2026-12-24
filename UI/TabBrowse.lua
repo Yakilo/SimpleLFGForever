@@ -674,22 +674,307 @@ function SLFG.BuildBrowseTab(parent, mode)
         applyNoteBox = UI.CreateEditBox(bottomBar, 260, 20, L.APPLY_NOTE_PLACEHOLDER)
         applyNoteBox:SetPoint("LEFT", myD, "RIGHT", 10, 0)
     else
+        local autoFillWin
+        local autoFillState = {
+            myRole = nil,
+            rejected = {}, -- [key] = true
+            invited = {},  -- [key] = { entry, role, tier, fallback }
+        }
+
+        local function RoleName(role)
+            if role == "TANK" then return L.ROLE_TANK end
+            if role == "HEALER" then return L.ROLE_HEALER end
+            if role == "DAMAGER" then return L.ROLE_DAMAGER end
+            return tostring(role or "?")
+        end
+
+        local function TierName(tier)
+            local labels = {
+                [1] = L.REC_TIER_ZONE,
+                [2] = L.REC_TIER_NEARBY,
+                [3] = L.REC_TIER_REGION,
+                [4] = L.REC_TIER_CONTINENT,
+                [5] = L.REC_TIER_ANY,
+            }
+            return labels[tier] or L.REC_TIER_ANY
+        end
+
+        local function OfferedRolesStr(entry)
+            if not entry or entry.rolesKnown == false or type(entry.roles) ~= "table" then return "?" end
+            local t = {}
+            if entry.roles.TANK then t[#t + 1] = "T" end
+            if entry.roles.HEALER then t[#t + 1] = "H" end
+            if entry.roles.DAMAGER then t[#t + 1] = "D" end
+            return #t > 0 and table.concat(t, "/") or "?"
+        end
+
+        local function RefreshAutoFillWindow()
+            if not autoFillWin or not autoFillWin:IsShown() then return end
+
+            local compNow = SLFG.GetCurrentGroupComposition(autoFillState.myRole)
+            for k in pairs(autoFillState.invited) do
+                if compNow.memberKeys[k] then
+                    autoFillState.invited[k] = nil
+                end
+            end
+
+            local data = SLFG.BuildAutoFillSuggestions(autoFillState.myRole, autoFillState.rejected, autoFillState.invited)
+            local comp = data.comp
+            local nc = data.needCounts
+
+            autoFillWin.statusText:SetText(string.format(
+                L.AUTOFILL_WIN_STATUS,
+                comp.totalMembers,
+                RoleName(autoFillState.myRole),
+                nc.TANK, L.ROLE_TANK,
+                nc.HEALER, L.ROLE_HEALER,
+                nc.DAMAGER, L.ROLE_DAMAGER
+            ))
+
+            local displayItems = {}
+            for k, item in pairs(autoFillState.invited) do
+                if not comp.memberKeys[k] then
+                    displayItems[#displayItems + 1] = {
+                        entry = item.entry,
+                        role = item.role,
+                        tier = item.tier,
+                        fallback = item.fallback,
+                        isInvited = true,
+                    }
+                end
+            end
+            for _, item in ipairs(data.suggestions) do
+                displayItems[#displayItems + 1] = {
+                    entry = item.entry,
+                    role = item.role,
+                    tier = item.tier,
+                    fallback = item.fallback,
+                    isInvited = false,
+                }
+            end
+            autoFillWin.currentItems = displayItems
+
+            for i = 1, 4 do
+                local row = autoFillWin.rows[i]
+                local item = displayItems[i]
+                if item and item.entry then
+                    local e = item.entry
+                    local rAtlas = UI.ROLE_LARGE_ATLAS[item.role]
+                    if rAtlas then
+                        row.roleIcon:SetAtlas(rAtlas, false)
+                        row.roleIcon:Show()
+                    else
+                        row.roleIcon:Hide()
+                    end
+                    local cAtlas = UI.ClassAtlas(e.classFile)
+                    if cAtlas then
+                        row.classIcon:SetAtlas(cAtlas, false)
+                        row.classIcon:Show()
+                    else
+                        row.classIcon:Hide()
+                    end
+                    local cr, cg, cb = SLFG.ClassColor(e.classFile)
+                    row.nameText:SetTextColor(cr, cg, cb)
+                    local lvlStr = type(e.level) == "number" and (" (" .. e.level .. ")") or ""
+                    local fbStr = item.fallback and (" |cffff9900[" .. L.AUTOFILL_DEMO_FALLBACK .. "]|r") or ""
+                    row.nameText:SetText((e.leaderName or "?") .. "|cffcccccc" .. lvlStr .. "|r" .. fbStr)
+
+                    local dr, dg, dbCol = SLFG.DistanceColor(e.distMeters, e.distStatus)
+                    local distHex = string.format("%02x%02x%02x", math.floor(dr * 255), math.floor(dg * 255), math.floor(dbCol * 255))
+                    row.infoText:SetText(string.format(
+                        "|cffffd100%s|r [%s]  •  |cff%s%s (%s)|r",
+                        RoleName(item.role),
+                        OfferedRolesStr(e),
+                        distHex,
+                        TierName(item.tier),
+                        SLFG.FormatDistance(e.distMeters, e.distStatus)
+                    ))
+
+                    if item.isInvited then
+                        row.inviteBtn:SetText(L.AUTOFILL_WIN_INVITED)
+                        row.inviteBtn:SetEnabled(false)
+                    else
+                        row.inviteBtn:SetText(L.BTN_INVITE)
+                        row.inviteBtn:SetEnabled(true)
+                        row.inviteBtn:SetScript("OnClick", function()
+                            if SLFG.InviteAutoFillSuggestion(e, item.role, autoFillState.myRole) then
+                                autoFillState.invited[e.leaderKey] = {
+                                    entry = e,
+                                    role = item.role,
+                                    tier = item.tier,
+                                    fallback = item.fallback,
+                                }
+                                RefreshAutoFillWindow()
+                            end
+                        end)
+                    end
+
+                    row.rejectBtn:SetScript("OnClick", function()
+                        autoFillState.invited[e.leaderKey] = nil
+                        autoFillState.rejected[e.leaderKey] = true
+                        RefreshAutoFillWindow()
+                    end)
+                    row:Show()
+                else
+                    row:Hide()
+                end
+            end
+
+            if comp.totalMembers >= 5 then
+                autoFillWin.emptyText:SetText("|cff00ff88" .. L.AUTOFILL_COMPLETE .. "|r")
+                autoFillWin.emptyText:Show()
+            elseif #displayItems == 0 then
+                autoFillWin.emptyText:SetText(L.AUTOFILL_NO_MATCH)
+                autoFillWin.emptyText:Show()
+            else
+                autoFillWin.emptyText:Hide()
+            end
+
+            local hasPendingInvitable = false
+            for _, item in ipairs(displayItems) do
+                if not item.isInvited then
+                    hasPendingInvitable = true
+                    break
+                end
+            end
+            autoFillWin.inviteAllBtn:SetEnabled(hasPendingInvitable)
+            autoFillWin.statsText:SetText(string.format(
+                L.AUTOFILL_DEMO_STATS,
+                data.poolCount, data.eligibleCount, data.skippedNote, data.skippedLevel, data.skippedInGroup
+            ))
+        end
+
+        local function EnsureAutoFillWindow()
+            if autoFillWin then return autoFillWin end
+            local w = CreateFrame("Frame", "SimpleLFGForeverAutoFillFrame", UIParent, "BasicFrameTemplateWithInset")
+            w:SetSize(520, 310)
+            w:SetPoint("CENTER")
+            w:SetFrameStrata("DIALOG")
+            w:SetToplevel(true)
+            w:SetMovable(true)
+            w:EnableMouse(true)
+            w:SetClampedToScreen(true)
+            w:RegisterForDrag("LeftButton")
+            w:SetScript("OnDragStart", w.StartMoving)
+            w:SetScript("OnDragStop", w.StopMovingOrSizing)
+            if w.TitleText then
+                w.TitleText:SetText(L.AUTOFILL_WIN_TITLE)
+            end
+
+            local statusText = w:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+            statusText:SetPoint("TOPLEFT", 16, -32)
+            statusText:SetPoint("TOPRIGHT", -16, -32)
+            statusText:SetJustifyH("LEFT")
+            w.statusText = statusText
+
+            w.rows = {}
+            for i = 1, 4 do
+                local row = CreateFrame("Frame", nil, w, "InsetFrameTemplate")
+                row:SetHeight(48)
+                row:SetPoint("TOPLEFT", 14, -52 - (i - 1) * 52)
+                row:SetPoint("TOPRIGHT", -14, -52 - (i - 1) * 52)
+
+                local roleIcon = row:CreateTexture(nil, "ARTWORK")
+                roleIcon:SetSize(24, 24)
+                roleIcon:SetPoint("LEFT", 8, 0)
+                row.roleIcon = roleIcon
+
+                local classIcon = row:CreateTexture(nil, "ARTWORK")
+                classIcon:SetSize(22, 22)
+                classIcon:SetPoint("LEFT", roleIcon, "RIGHT", 6, 0)
+                row.classIcon = classIcon
+
+                local rejectBtn = UI.CreateWoWButton(row, L.BTN_DECLINE, 78, 22)
+                rejectBtn:SetPoint("RIGHT", -8, 0)
+                row.rejectBtn = rejectBtn
+
+                local inviteBtn = UI.CreateWoWButton(row, L.BTN_INVITE, 82, 22)
+                inviteBtn:SetPoint("RIGHT", rejectBtn, "LEFT", -6, 0)
+                row.inviteBtn = inviteBtn
+
+                local nameText = row:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+                nameText:SetPoint("TOPLEFT", classIcon, "TOPRIGHT", 8, 2)
+                nameText:SetPoint("RIGHT", inviteBtn, "LEFT", -8, 0)
+                nameText:SetJustifyH("LEFT")
+                nameText:SetWordWrap(false)
+                row.nameText = nameText
+
+                local infoText = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+                infoText:SetPoint("BOTTOMLEFT", classIcon, "BOTTOMRIGHT", 8, -2)
+                infoText:SetPoint("RIGHT", inviteBtn, "LEFT", -8, 0)
+                infoText:SetJustifyH("LEFT")
+                infoText:SetWordWrap(false)
+                row.infoText = infoText
+
+                w.rows[i] = row
+            end
+
+            local emptyText = w:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+            emptyText:SetPoint("CENTER", 0, -4)
+            emptyText:Hide()
+            w.emptyText = emptyText
+
+            local statsText = w:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+            statsText:SetPoint("BOTTOMLEFT", 16, 36)
+            statsText:SetPoint("BOTTOMRIGHT", -16, 36)
+            statsText:SetJustifyH("LEFT")
+            w.statsText = statsText
+
+            local inviteAllBtn = UI.CreateWoWButton(w, L.AUTOFILL_WIN_BTN_INVITE_ALL, 120, 22)
+            inviteAllBtn:SetPoint("BOTTOMLEFT", 14, 10)
+            inviteAllBtn:SetScript("OnClick", function()
+                for _, item in ipairs(w.currentItems or {}) do
+                    if not item.isInvited and item.entry then
+                        if SLFG.InviteAutoFillSuggestion(item.entry, item.role, autoFillState.myRole) then
+                            autoFillState.invited[item.entry.leaderKey] = {
+                                entry = item.entry,
+                                role = item.role,
+                                tier = item.tier,
+                                fallback = item.fallback,
+                            }
+                        end
+                    end
+                end
+                RefreshAutoFillWindow()
+            end)
+            w.inviteAllBtn = inviteAllBtn
+
+            local refreshBtn = UI.CreateWoWButton(w, L.AUTOFILL_WIN_BTN_REFRESH, 110, 22)
+            refreshBtn:SetPoint("LEFT", inviteAllBtn, "RIGHT", 8, 0)
+            refreshBtn:SetScript("OnClick", function()
+                RefreshAutoFillWindow()
+            end)
+
+            local closeBtn = UI.CreateWoWButton(w, L.AUTOFILL_WIN_BTN_CLOSE, 96, 22)
+            closeBtn:SetPoint("BOTTOMRIGHT", -14, 10)
+            closeBtn:SetScript("OnClick", function() w:Hide() end)
+
+            SLFG:On("AUTOFILL_ROSTER_CHANGED", RefreshAutoFillWindow)
+            SLFG:On("SEARCH_RESULTS_UPDATED", RefreshAutoFillWindow)
+            SLFG:On("AUTOFILL_SUGGESTION_FAILED", function(failedKey)
+                if autoFillState.invited[failedKey] then
+                    autoFillState.invited[failedKey] = nil
+                    autoFillState.rejected[failedKey] = true
+                    RefreshAutoFillWindow()
+                end
+            end)
+
+            autoFillWin = w
+            return w
+        end
+
+        local function OpenAutoFillWindow(myRole)
+            autoFillState.myRole = myRole
+            wipe(autoFillState.rejected)
+            wipe(autoFillState.invited)
+            local w = EnsureAutoFillWindow()
+            w:Show()
+            RefreshAutoFillWindow()
+        end
+
         local autoFillBtn = UI.CreateWoWButton(bottomBar, L.BTN_AUTOFILL_GROUP, 155, 22)
         autoFillBtn:SetPoint("LEFT", 4, 0)
-        local function UpdateAutoFillButton()
-            local session = SLFG.autoFillSession
-            if session and session.active then
-                local comp = SLFG.GetCurrentGroupComposition(session.myRole)
-                autoFillBtn:SetText(string.format(L.BTN_AUTOFILL_STOP, comp.totalMembers))
-            else
-                autoFillBtn:SetText(L.BTN_AUTOFILL_GROUP)
-            end
-        end
         autoFillBtn:SetScript("OnClick", function(self)
-            if SLFG.autoFillSession and SLFG.autoFillSession.active then
-                SLFG.StopAutoFill()
-                return
-            end
             if not HasActivitySelection() then
                 if UIErrorsFrame and UIErrorsFrame.AddMessage then
                     UIErrorsFrame:AddMessage(L.SELECT_ACTIVITY_REQUIRED, 1, 0.82, 0)
@@ -708,16 +993,14 @@ function SLFG.BuildBrowseTab(parent, mode)
                         local atlas = UI.ROLE_MICRO_ATLAS[rc.role]
                         local prefix = (atlas and "|A:" .. atlas .. ":14:14|a ") or ""
                         root:CreateButton(prefix .. rc.label, function()
-                            SLFG.AutoFillGroup(rc.role)
+                            OpenAutoFillWindow(rc.role)
                         end)
                     end
                 end)
             else
-                SLFG.AutoFillGroup()
+                OpenAutoFillWindow("DAMAGER")
             end
         end)
-        SLFG:On("AUTOFILL_STATE_CHANGED", UpdateAutoFillButton)
-        UpdateAutoFillButton()
         autoFillBtn:SetScript("OnEnter", function(self)
             GameTooltip:SetOwner(self, "ANCHOR_TOP")
             GameTooltip:SetText(L.BTN_AUTOFILL_GROUP, 1, 0.82, 0)
